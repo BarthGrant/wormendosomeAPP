@@ -70,7 +70,10 @@ jobs:
           Rename-Item dist/wormendosomeAPP $name
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
 
+      # private repos have little artifact storage: tag builds go to the release instead
       - uses: actions/upload-artifact@v4
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        continue-on-error: true
         with:
           name: wormendosomeAPP-v${{ steps.ver.outputs.version }}-windows
           path: dist/wormendosomeAPP-v${{ steps.ver.outputs.version }}-windows.zip

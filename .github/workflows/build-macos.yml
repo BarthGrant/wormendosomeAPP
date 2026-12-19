@@ -54,7 +54,10 @@ jobs:
           name="wormendosomeAPP-v${{ steps.ver.outputs.version }}-mac-apple-silicon"
           ditto -c -k --keepParent dist/wormendosomeAPP.app "dist/$name.zip"
 
+      # private repos have little artifact storage: tag builds go to the release instead
       - uses: actions/upload-artifact@v4
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        continue-on-error: true
         with:
           name: wormendosomeAPP-v${{ steps.ver.outputs.version }}-mac-apple-silicon
           path: dist/wormendosomeAPP-v${{ steps.ver.outputs.version }}-mac-apple-silicon.zip
