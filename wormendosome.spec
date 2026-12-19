@@ -40,7 +40,7 @@ if sys.platform == "win32":
                         extra_binaries.append((str(_dist.locate_file(_f)), os.path.join("cuda", "bin")))
         print("GPU build: CUDA libraries:", sorted(_seen))
         extra_hidden += collect_submodules("cupy") + collect_submodules("cupy_backends")
-        extra_hidden += ["fastrlock", "fastrlock.rlock"]
+        extra_hidden += ["fastrlock", "fastrlock.rlock", "graphlib"]   # CuPy imports graphlib at run time
         extra_datas += collect_data_files("cupy")      # headers its kernels compile against
         from PyInstaller.utils.hooks import copy_metadata
         from importlib import metadata as _md
