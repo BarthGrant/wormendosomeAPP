@@ -394,7 +394,9 @@ def cuda_library_report() -> str:
         import cupy as cp
     except Exception as exc:  # noqa: BLE001
         msg = " ".join(l.strip() for l in str(exc).splitlines() if l.strip() and set(l.strip()) != {"="})
-        return f"CuPy not available ({type(exc).__name__}: {msg[:600]})"
+        i = msg.find("DLL dependencies")
+        detail = msg[i:i + 1500] if i >= 0 else msg[:600]
+        return f"CuPy not available ({type(exc).__name__}: {detail})"
     parts = [f"CuPy {cp.__version__}"]
     try:
         v = cp.cuda.runtime.runtimeGetVersion()
