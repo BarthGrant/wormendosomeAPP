@@ -152,6 +152,6 @@ choices than intensities. Compare conditions only within one run's settings.
 Mac: double-click `build_mac.command` (installs MLX for Metal when it is available for
 your Python). Windows and Mac builds are made by GitHub Actions on a `v*` tag; each
 runs the self-test inside the built program. The Windows build bundles CuPy with the
-CUDA runtime, NVRTC and cuFFT (about 400 MB more); it needs a recent NVIDIA driver on
+CUDA runtime, NVRTC, cuFFT, cuBLAS and cuRAND (about 1 GB more); it needs a recent NVIDIA driver on
 the machine and nothing else. The build machines have no GPU, so the GPU path is first
 tested by running the self-test on the workstation.
