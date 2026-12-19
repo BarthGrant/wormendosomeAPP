@@ -1,6 +1,6 @@
 # wormendosomeAPP
 
-Version 1.1.0
+Version 1.1.1
 
 Quantifies endosomes and other fluorescent puncta in *C. elegans* tissues (intestine,
 coelomocytes, hypodermis, ALM neurons, ...) from spinning-disk z-stacks acquired in

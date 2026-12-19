@@ -30,6 +30,20 @@ if sys.platform == "win32":
         extra_hidden += collect_submodules("cupy") + collect_submodules("cupy_backends")
         extra_hidden += ["fastrlock", "fastrlock.rlock"]
         extra_datas += collect_data_files("cupy")      # headers its kernels compile against
+        from PyInstaller.utils.hooks import copy_metadata
+        from importlib import metadata as _md
+        for _dist in _md.distributions():          # CuPy reads its own and the CUDA packages' metadata
+            _n = (_dist.metadata["Name"] or "").lower()
+            if _n.startswith(("cupy", "nvidia-", "fastrlock", "cuda-")):
+                try:
+                    extra_datas += copy_metadata(_dist.metadata["Name"])
+                except Exception:
+                    pass
+        for _pkg in ("cuda.pathfinder", "cuda.bindings"):
+            try:
+                extra_hidden += collect_submodules(_pkg)
+            except Exception:
+                pass
         print(f"GPU build: {len(extra_binaries)} CUDA libraries bundled")
     except ImportError as exc:
         print(f"CPU-only build ({exc})")

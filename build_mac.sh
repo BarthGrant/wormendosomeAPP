@@ -59,7 +59,7 @@ echo "== verifying the analysis imports and the CLI responds =="
 "$PY" -c "import wormendosome, wormendosome.pipeline, wormendosome.deconv; print('import OK', wormendosome.__version__)"
 
 echo "== building =="
-rm -rf build dist
+rm -rf build dist 2>/dev/null || { sleep 1; rm -rf build dist 2>/dev/null; } || true   # Finder may re-create .DS_Store
 "$PY" -m PyInstaller --clean --noconfirm wormendosome.spec
 
 echo "== startup and self-test on the built app =="
