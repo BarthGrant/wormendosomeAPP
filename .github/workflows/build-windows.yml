@@ -4,6 +4,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Attach the build to this existing release (e.g. v1.1.1); leave empty for none"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -63,24 +68,42 @@ jobs:
           grep -q "NVRTC" selftest.log || { echo "CUDA libraries missing from the build"; exit 1; }
           echo "self-test passed inside the frozen build (no GPU on this machine: CPU path tested, CUDA libraries load)"
 
+      - name: Largest files in the build
+        shell: bash
+        run: find dist/wormendosomeAPP -type f -printf "%s %p\n" | sort -rn | head -25 | awk '{printf "%8.1f MB  %s\n", $1/1048576, $2}'; du -sh dist/wormendosomeAPP
+
+      # 7-Zip's deflate at maximum effort: GitHub release files must be under 2 GB
       - name: Rename with version and zip
         shell: pwsh
         run: |
           $name = "wormendosomeAPP-v${{ steps.ver.outputs.version }}-windows"
           Rename-Item dist/wormendosomeAPP $name
-          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+          Push-Location dist
+          7z a -tzip -mx=9 -mfb=258 -mpass=3 "$name.zip" $name | Select-Object -Last 3
+          Pop-Location
+          $size = (Get-Item "dist/$name.zip").Length
+          "zip size: {0:N0} MB" -f ($size / 1MB)
+          if ($size -gt 1.95GB) {
+            # too big for a release file: use 7-Zip's own format (Windows 11 opens .7z)
+            Remove-Item "dist/$name.zip"
+            Push-Location dist
+            7z a -t7z -mx=9 "$name.7z" $name | Select-Object -Last 3
+            Pop-Location
+            "7z size: {0:N0} MB" -f ((Get-Item "dist/$name.7z").Length / 1MB)
+          }
 
       # private repos have little artifact storage: tag builds go to the release instead
       - uses: actions/upload-artifact@v4
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        if: ${{ !startsWith(github.ref, 'refs/tags/') && inputs.release_tag == '' }}
         continue-on-error: true
         with:
           name: wormendosomeAPP-v${{ steps.ver.outputs.version }}-windows
-          path: dist/wormendosomeAPP-v${{ steps.ver.outputs.version }}-windows.zip
+          path: dist/wormendosomeAPP-v${{ steps.ver.outputs.version }}-windows.*
           if-no-files-found: error
 
-      - name: Attach to the GitHub release (tag builds only)
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Attach to the GitHub release (tag builds, or a manual run naming a release)
+        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/wormendosomeAPP-v${{ steps.ver.outputs.version }}-windows.zip
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          files: dist/wormendosomeAPP-v${{ steps.ver.outputs.version }}-windows.*
