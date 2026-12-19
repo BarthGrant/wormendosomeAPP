@@ -24,8 +24,9 @@ jobs:
           python -m pip install -r requirements.txt pyinstaller
           # NVIDIA GPU support: CuPy plus the CUDA runtime, NVRTC and cuFFT libraries
           python -m pip install cupy-cuda12x nvidia-cuda-runtime-cu12 nvidia-cuda-nvrtc-cu12 nvidia-cufft-cu12 nvidia-cublas-cu12 nvidia-curand-cu12
+          python -m pip install cutensor-cu12 || echo "cuTENSOR package not available"
           python -c "import cupy; print('CuPy', cupy.__version__); cupy.show_config()"
-          python -c "import nvidia, glob, os; [print('CUDA DLL:', p) for r in nvidia.__path__ for p in glob.glob(os.path.join(r, '*', 'bin', '*.dll'))]"
+          python -c "import importlib.metadata as m; [print('DLL:', d.metadata['Name'], f) for d in m.distributions() if (d.metadata['Name'] or '').lower().startswith(('nvidia-','cutensor','cupy','cuda-')) for f in (d.files or []) if str(f).lower().endswith('.dll')]"
 
       - name: Read version
         id: ver
