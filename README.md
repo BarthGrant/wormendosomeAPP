@@ -12,6 +12,43 @@ It shares its review window, puncta methods, report and Stats window with
 IntestinalGFP; the spectral unmixing of IntestinalGFP is replaced here by MetaMorph
 input and deconvolution.
 
+## Installing
+
+Download the zip for your computer from the
+[latest release](https://github.com/BarthGrant/wormendosomeAPP/releases/latest).
+No GitHub account is needed. The apps are not signed by Apple or Microsoft, so the
+first launch needs one extra step.
+
+**Mac (Apple silicon, macOS 15 Sequoia or later)**
+
+1. Unzip, drag **wormendosomeAPP** to Applications and double-click it. macOS blocks
+   it; click **Done** (not Move to Trash).
+2. Open **System Settings > Privacy & Security** and scroll down to **Security**.
+3. Click **Open Anyway** (shown for about an hour after the blocked attempt), enter
+   your login password, then click **Open**.
+
+This is needed only once; afterwards it opens normally. Right-click > Open no longer
+works for this on current macOS. Alternatively, in Terminal, run once:
+`xattr -dr com.apple.quarantine /Applications/wormendosomeAPP.app`
+
+**Windows 10/11**
+
+1. Right-click the zip and choose **Extract All**. Keep the whole folder together;
+   the program will not run from inside the zip.
+2. Double-click **wormendosomeAPP.exe** in the extracted folder.
+3. If "Windows protected your PC" appears, click **More info**, then **Run anyway**.
+
+On a computer with an NVIDIA graphics card, deconvolution runs on the GPU. To check,
+open PowerShell in the extracted folder (Shift+right-click in the folder > Open
+PowerShell window here) and run:
+
+```
+$env:WORMENDOSOME_LOG="$PWD\selftest.txt"; Start-Process .\wormendosomeAPP.exe --selftest -Wait; notepad selftest.txt
+```
+
+The GPU line should name your card. If it reports an insufficient driver, update the
+NVIDIA driver.
+
 ## Running it
 
 ```
