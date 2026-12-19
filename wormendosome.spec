@@ -1,0 +1,122 @@
+# PyInstaller spec - one-folder build.
+#
+# Deliberately NO excludes for scipy or scikit-image submodules: both load parts of
+# themselves lazily, and excluding submodules that the analysis never names directly
+# produces a binary that imports fine and then fails at run time inside
+# scipy.optimize / skimage.morphology.  The folder is larger; it works.
+
+import os
+import re
+import sys
+block_cipher = None
+
+with open(os.path.join('wormendosome', '__init__.py')) as _fh:
+    VERSION = re.search(r'__version__\s*=\s*"([^"]+)"', _fh.read()).group(1)
+
+# Windows GPU build: CuPy and the CUDA libraries it needs (runtime, NVRTC for its
+# kernels, cuFFT), taken from the nvidia-* pip packages and placed in _internal/cuda/bin,
+# where wormendosome.accel points CuPy before loading it.  Without CuPy installed the
+# build is CPU-only and nothing here is added.
+extra_binaries, extra_datas, extra_hidden = [], [], []
+if sys.platform == "win32":
+    try:
+        import glob
+        import cupy  # noqa: F401
+        import nvidia
+        from PyInstaller.utils.hooks import collect_submodules, collect_data_files
+        for root in list(nvidia.__path__):
+            for dll in glob.glob(os.path.join(root, "*", "bin", "*.dll")):
+                extra_binaries.append((dll, os.path.join("cuda", "bin")))
+        extra_hidden += collect_submodules("cupy") + collect_submodules("cupy_backends")
+        extra_hidden += ["fastrlock", "fastrlock.rlock"]
+        extra_datas += collect_data_files("cupy")      # headers its kernels compile against
+        print(f"GPU build: {len(extra_binaries)} CUDA libraries bundled")
+    except ImportError as exc:
+        print(f"CPU-only build ({exc})")
+
+# Mac GPU build: MLX (or else PyTorch) for Metal, when installed.
+if sys.platform == "darwin":
+    from PyInstaller.utils.hooks import collect_all
+    for _pkg in ("mlx", "torch"):
+        try:
+            __import__(_pkg)
+        except ImportError:
+            continue
+        _d, _b, _h = collect_all(_pkg)
+        extra_datas += _d
+        extra_binaries += _b
+        extra_hidden += _h
+        print(f"Metal build: {_pkg} bundled")
+        break
+
+a = Analysis(
+    ["app.py"],
+    pathex=[os.path.abspath(".")],
+    binaries=extra_binaries,
+    datas=extra_datas,
+    hiddenimports=extra_hidden + [
+        "wormendosome", "wormendosome.core", "wormendosome.metamorph", "wormendosome.deconv",
+        "wormendosome.pipeline", "wormendosome.batch", "wormendosome.shape",
+        "wormendosome.review", "wormendosome.classifier", "wormendosome.report",
+        "wormendosome.presets", "wormendosome.accel",
+        "gfpstats", "gfpstats.data", "gfpstats.stats", "gfpstats.plot", "gfpstats.statsapp",
+        "matplotlib.backends.backend_tkagg", "matplotlib.backends.backend_agg",
+        "matplotlib.backends.backend_pdf", "matplotlib.backends.backend_svg",
+        "tifffile", "imagecodecs",
+        "scipy.fft", "scipy.optimize", "scipy.ndimage", "scipy.stats", "scipy.special",
+        "scipy.spatial.transform._rotation_groups",
+        "skimage.filters", "skimage.morphology", "skimage.measure",
+        "skimage.segmentation", "skimage.draw", "skimage.feature",
+        "sklearn", "sklearn.ensemble", "sklearn.ensemble._forest", "sklearn.tree",
+        "sklearn.tree._utils", "sklearn.utils._typedefs", "sklearn.utils._heap",
+        "sklearn.utils._sorting", "sklearn.utils._vector_sentinel",
+        "sklearn.neighbors._partition_nodes", "joblib",
+    ],
+    hookspath=[],
+    runtime_hooks=[],
+    excludes=["PyQt5", "PyQt6", "PySide2", "PySide6", "IPython", "jupyter",
+              "notebook", "pytest", "sphinx", "pandas.tests"],
+    win_no_prefer_redirects=False,
+    win_private_assemblies=False,
+    cipher=block_cipher,
+    noarchive=False,
+)
+pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
+
+exe = EXE(
+    pyz, a.scripts, [],
+    exclude_binaries=True,
+    name="wormendosomeAPP",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=False,          # GUI app; --cli still works from a terminal
+    disable_windowed_traceback=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+)
+coll = COLLECT(
+    exe, a.binaries, a.zipfiles, a.datas,
+    strip=False, upx=False, upx_exclude=[], name="wormendosomeAPP",
+)
+
+# On macOS wrap the folder in a proper .app bundle.  Without it the build is a bare
+# Unix executable, which Finder opens by launching Terminal; console=False above only
+# takes effect inside a bundle.
+if sys.platform == "darwin":
+    app = BUNDLE(
+        coll,
+        name="wormendosomeAPP.app",
+        bundle_identifier="edu.rutgers.grantlab.wormendosome",
+        version=VERSION,
+        info_plist={
+            "CFBundleName": "wormendosomeAPP",
+            "CFBundleDisplayName": "wormendosomeAPP",
+            "CFBundleShortVersionString": VERSION,
+            "CFBundleVersion": VERSION,
+            "NSHighResolutionCapable": True,
+            "LSMinimumSystemVersion": "11.0",
+        },
+    )

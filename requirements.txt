@@ -1,0 +1,12 @@
+# Floors reflect the oldest API this code needs, not the newest tested.
+# Tested with numpy 2.x, scipy 1.18, scikit-image 0.26, tifffile 2026.9, matplotlib 3.11,
+# scikit-learn 1.10 (Python 3.12-3.15).  tifffile reads MetaMorph .stk (UIC tags) and
+# MetaSeries TIFFs; imagecodecs decodes compressed TIFFs.
+numpy>=1.24
+scipy>=1.9
+scikit-image>=0.19
+tifffile>=2022.5
+matplotlib>=3.5
+imagecodecs>=2021.7
+scikit-learn>=1.0
+joblib>=1.0
