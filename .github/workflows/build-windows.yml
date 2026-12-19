@@ -70,7 +70,9 @@ jobs:
 
       - name: Largest files in the build
         shell: bash
-        run: find dist/wormendosomeAPP -type f -printf "%s %p\n" | sort -rn | head -25 | awk '{printf "%8.1f MB  %s\n", $1/1048576, $2}'; du -sh dist/wormendosomeAPP
+        run: |
+          (find dist/wormendosomeAPP -type f -printf "%s %p\n" | sort -rn | head -25 | awk '{printf "%8.1f MB  %s\n", $1/1048576, $2}') || true
+          du -sh dist/wormendosomeAPP || true
 
       # 7-Zip's deflate at maximum effort: GitHub release files must be under 2 GB
       - name: Rename with version and zip
