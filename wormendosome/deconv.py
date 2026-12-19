@@ -368,7 +368,11 @@ def richardson_lucy(stack: np.ndarray, psf: np.ndarray, n_iter: int = 20,
     data[pz:pz + img.shape[0], py:py + img.shape[1], px:px + img.shape[2]] = img
     weight = np.zeros(shape, np.float32)
     weight[pz:pz + img.shape[0], py:py + img.shape[1], px:px + img.shape[2]] = 1.0
-    inv_norm = (1.0 / np.maximum(C.corr(weight), 1e-6)).astype(np.float32)
+    # voxels the data do not reach (coverage below 0.1%, beyond the PSF's reach from
+    # every measured voxel) are not updated: dividing by their near-zero coverage
+    # would amplify FFT rounding into a runaway (seen on GPUs, whose FFTs round more)
+    cover = C.corr(weight)
+    inv_norm = np.where(cover > 1e-3, 1.0 / np.maximum(cover, 1e-3), 0.0).astype(np.float32)
     est0 = _initial_estimate(data, weight, b)
 
     B = _backend(backend)
@@ -396,6 +400,7 @@ def richardson_lucy(stack: np.ndarray, psf: np.ndarray, n_iter: int = 20,
         new = B.clamp_min(new, 0.0)
         g2, g1 = g1, (new - y)
         prev, est = est, new
+        B.materialize(est, prev, g1, g2)
         if progress:
             progress(it + 1, n_iter)
     out = B.np(est)[pz:pz + img.shape[0], py:py + img.shape[1], px:px + img.shape[2]]

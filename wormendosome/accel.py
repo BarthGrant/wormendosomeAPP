@@ -79,6 +79,10 @@ class _Backend:
     def sync(self):
         pass
 
+    def materialize(self, *arrays):
+        """Compute pending work now (MLX evaluates lazily: without this, every
+        iteration is appended to one growing graph, which on the GPU went wrong)."""
+
     def grad(self, x, axis):
         """Central differences with one-sided ends, as numpy.gradient."""
         n = x.shape[axis]
@@ -204,7 +208,7 @@ class MLXBackend(_Backend):
         mx.set_default_device(mx.gpu)
         self.mx = mx
         try:
-            info = mx.metal.device_info()
+            info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
             dev = info.get("device_name", "Apple GPU")
             mem = info.get("memory_size", 0) / 2 ** 30
             self.description = f"{dev} ({mem:.0f} GB unified memory, Metal via MLX)"
@@ -246,6 +250,9 @@ class MLXBackend(_Backend):
 
     def sync(self):
         self.mx.synchronize() if hasattr(self.mx, "synchronize") else None
+
+    def materialize(self, *arrays):
+        self.mx.eval(*[a for a in arrays if a is not None])
 
 
 class TorchBackend(_Backend):
@@ -336,6 +343,16 @@ def _check(b: _Backend) -> None:
     err = float(np.max(np.abs(got - ref)) / np.max(np.abs(ref)))
     if not np.isfinite(err) or err > 1e-4:
         raise RuntimeError(f"GPU result differs from the CPU result (relative error {err:.1e})")
+    # and a short deconvolution, the way the analysis runs it
+    from . import deconv as D
+    img = (rng.poisson(50, (20, 64, 64)) + 100).astype(np.float32)
+    o = D.Optics(pixel_um=0.11, z_step_um=0.3)
+    psf = D.theoretical_psf(o, shape=(9, 21, 21))
+    a = D.richardson_lucy(img, psf, 25, noise="high", backend=b)
+    r = D.richardson_lucy(img, psf, 25, noise="high", backend=cpu())
+    err = float(np.max(np.abs(a - r)) / max(float(np.max(np.abs(r))), 1e-9))
+    if not np.isfinite(err) or err > 0.02:
+        raise RuntimeError(f"GPU deconvolution differs from the CPU result ({err:.1e})")
 
 
 def select(mode: str = "auto") -> _Backend:
@@ -354,10 +371,12 @@ def select(mode: str = "auto") -> _Backend:
             _check(b)
             chosen = b
             break
-        except ImportError:
-            _NOTES.append(f"{label} not installed")
+        except ImportError as exc:
+            msg = " ".join(l.strip() for l in str(exc).splitlines() if l.strip() and set(l.strip()) != {"="})
+            _NOTES.append(f"{label} not available ({msg[:200]})" if msg else f"{label} not installed")
         except Exception as exc:  # noqa: BLE001 - any failure means: not this one
-            _NOTES.append(f"{label}: {str(exc).splitlines()[0][:160]}")
+            msg = " ".join(l.strip() for l in str(exc).splitlines() if l.strip())
+            _NOTES.append(f"{label}: {msg[:200]}")
     _CHOSEN["auto"] = chosen or cpu()
     return _CHOSEN["auto"]
 
@@ -374,7 +393,8 @@ def cuda_library_report() -> str:
         _prepare_bundled_cuda()
         import cupy as cp
     except Exception as exc:  # noqa: BLE001
-        return f"CuPy not available ({str(exc).splitlines()[0][:120]})"
+        msg = " ".join(l.strip() for l in str(exc).splitlines() if l.strip() and set(l.strip()) != {"="})
+        return f"CuPy not available ({type(exc).__name__}: {msg[:600]})"
     parts = [f"CuPy {cp.__version__}"]
     try:
         v = cp.cuda.runtime.runtimeGetVersion()
