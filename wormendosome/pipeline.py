@@ -1,0 +1,544 @@
+"""Per-image analysis: read a MetaMorph z-stack, deconvolve it, project it, and
+measure puncta inside a hand-drawn tissue outline.
+
+``prepare_unit`` does everything up to segmentation (reading, deconvolution,
+projection); ``finish_image`` measures with the outline and thresholds chosen in the
+review window (or re-used from an earlier run).
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import os
+from dataclasses import asdict, dataclass, field
+from types import SimpleNamespace
+
+import numpy as np
+import tifffile
+from scipy import ndimage as ndi
+
+from . import __version__, APP_NAME
+from . import deconv as D
+from .core import measure_puncta, remove_small, roi_robust_stats, segment_puncta, subtract_background
+from .metamorph import Unit, pick_channel
+from .shape import shape_factors, stability_scan
+
+
+@dataclass
+class Params:
+    """Every analysis parameter, recorded verbatim into run_settings.txt."""
+    # channels
+    signal_channel: str = ""          # part of the channel name; "" = the only / first channel
+    dapi_channel: str = ""            # part of the DAPI channel's name; "" = no granule masking
+    # calibration, used only when the file does not record it (0 = must be in the file)
+    pixel_size_um: float = 0.0
+    z_step_um: float = 0.0
+    # optics (for the theoretical PSF and the blind estimate)
+    # defaults: Grant lab X-Light V2 (60 um pinholes), 100x/1.46 oil, LDI 470 nm,
+    # Chroma 519/26 emission
+    na: float = 1.46
+    n_immersion: float = 1.515
+    em_nm: float = 519.0
+    ex_nm: float = 470.0
+    modality: str = "spinning_disk"   # 'spinning_disk' or 'widefield'
+    pinhole_um: float = 60.0
+    magnification: float = 100.0
+    crosstalk: float = 0.5            # light through neighbouring pinholes (share of the PSF)
+    # deconvolution
+    deconvolve: bool = True
+    psf_mode: str = "session"         # 'session' (saved PSF file), 'theoretical', 'blind'
+    psf_file: str = ""
+    decon_iterations: int = 40
+    gpu: str = "auto"                 # 'auto' (use a GPU when one works) or 'cpu'
+    noise: str = "high"               # 'none', 'low', 'medium', 'high'
+    z_projection: str = "max"         # 'max', 'sum' or 'each' (every slice)
+    # gut granules (DAPI channel)
+    granule_k_sigma: float = 3.0
+    granule_dilate_um: float = 0.3
+    granule_min_area_um2: float = 0.1
+    # puncta
+    puncta_k_sigma: float = 2.5
+    puncta_min_area_um2: float = 0.05
+    puncta_smooth_px: float = 1.0
+    background_radius_um: float = 0.0
+    shape_factors: bool = True
+    shape_stability: bool = False
+    # outputs and re-use
+    save_tifs: bool = True
+    save_deconvolved_stack: bool = True
+    save_qc: bool = True
+    thresholds_file: str = ""
+    classifier_file: str = ""
+
+    def to_dict(self):
+        return asdict(self)
+
+    def optics(self, pixel_um: float, z_step_um: float) -> D.Optics:
+        return D.Optics(na=self.na, n_immersion=self.n_immersion, em_nm=self.em_nm,
+                        ex_nm=self.ex_nm, pixel_um=pixel_um, z_step_um=z_step_um,
+                        modality=self.modality, pinhole_um=self.pinhole_um,
+                        magnification=self.magnification, crosstalk=self.crosstalk)
+
+
+def safe_name(name: str) -> str:
+    return "".join(c if (c.isalnum() or c in "-_.") else "_" for c in name).strip("_")
+
+
+# --------------------------------------------------------------------------- #
+# PSFs for a run
+
+class PSFProvider:
+    """Hands out the PSF for each stack, according to ``params.psf_mode``, and keeps
+    a record of what was used."""
+
+    def __init__(self, params: Params, on_warning=None):
+        self.p = params
+        self.warn = on_warning or (lambda m: None)
+        self.session = None
+        self._cache = {}
+        if params.deconvolve and params.psf_mode == "session":
+            if not params.psf_file:
+                raise ValueError("a session PSF was chosen but no PSF file was given; make "
+                                 "one with 'Make session PSF...' or choose another PSF")
+            self.session = D.load_psf(params.psf_file)
+            o = self.session.optics
+            diffs = [f"{k} {getattr(o, k)} vs settings {getattr(params, k)}"
+                     for k in ("na", "em_nm", "n_immersion", "crosstalk")
+                     if abs(float(getattr(o, k)) - float(getattr(params, k))) > 1e-6]
+            if diffs:
+                self.warn(f"session PSF {os.path.basename(params.psf_file)} was made with "
+                          f"other optics settings ({'; '.join(diffs)}); the PSF file is used")
+
+    def describe(self) -> str:
+        if not self.p.deconvolve:
+            return "no deconvolution"
+        if self.p.psf_mode == "session":
+            return f"session PSF {os.path.basename(self.p.psf_file)} ({self.session.describe()})"
+        if self.p.psf_mode == "theoretical":
+            return "theoretical PSF from the optics settings"
+        return "blind: PSF estimated from each stack's own puncta"
+
+    def get(self, data: np.ndarray, pixel_um: float, z_step_um: float, label: str) -> dict:
+        optics = self.p.optics(pixel_um, z_step_um)
+        nz = data.shape[0]
+        nz_max = max(2 * nz - 1, 7) if nz > 1 else 1
+        if self.p.psf_mode == "session":
+            psf = D.resample_psf(self.session.psf, self.session.optics, pixel_um, z_step_um)
+            if nz == 1:
+                psf = psf[[psf.shape[0] // 2]]
+            elif psf.shape[0] > nz_max:
+                c = psf.shape[0] // 2
+                h = nz_max // 2
+                psf = psf[c - h:c + h + 1]
+            return {"psf": psf / psf.sum(), "source": f"session PSF {os.path.basename(self.p.psf_file)}",
+                    "sa_waves": float("nan"), "optics": self.session.optics}
+        if self.p.psf_mode == "blind" and nz >= 7:
+            try:
+                r = D.estimate_psf_from_stack(data, optics)
+                for n in r["notes"]:
+                    self.warn(f"{label}: {n}")
+                src = (f"blind ({r['n_puncta']} puncta)" if r.get("reliable", True)
+                       else "theoretical (blind estimate unreliable)")
+                return {"psf": r["psf"], "source": src,
+                        "sa_waves": r["sa_waves"], "optics": optics}
+            except ValueError as exc:
+                self.warn(f"{label}: blind PSF estimate failed ({exc}); the theoretical PSF "
+                          f"was used")
+        elif self.p.psf_mode == "blind":
+            self.warn(f"{label}: a blind PSF estimate needs a z-stack of at least 7 slices; "
+                      f"the theoretical PSF was used")
+        key = (round(pixel_um, 5), round(z_step_um, 5), nz_max)
+        if key not in self._cache:
+            shape = D._psf_shape(optics, nz_max=nz_max) if nz > 1 else (1,) + D._psf_shape(optics)[1:]
+            if nz > 1:
+                self._cache[key] = D.theoretical_psf(optics, shape)
+            else:
+                full = D.theoretical_psf(optics, D._psf_shape(optics))
+                self._cache[key] = (full[[full.shape[0] // 2]] / full[full.shape[0] // 2].sum())
+        return {"psf": self._cache[key], "source": "theoretical", "sa_waves": 0.0,
+                "optics": optics}
+
+
+# --------------------------------------------------------------------------- #
+
+def _choose_channels(unit: Unit, params: Params) -> "tuple[str, str | None]":
+    names = unit.channel_names()
+    dapi = pick_channel(names, params.dapi_channel) if params.dapi_channel else None
+    if params.dapi_channel and dapi is None:
+        raise ValueError(f"no channel named like '{params.dapi_channel}' (channels: "
+                         f"{', '.join(names)}); pair the DAPI stack as name_w2DAPI, or "
+                         f"clear the DAPI channel setting")
+    if params.signal_channel:
+        sig = pick_channel(names, params.signal_channel)
+        if sig is None:
+            raise ValueError(f"no channel named like '{params.signal_channel}' (channels: "
+                             f"{', '.join(names)})")
+    else:
+        rest = [n for n in names if n != dapi]
+        if not rest:
+            raise ValueError("the only channel is the DAPI channel")
+        if len(rest) > 1:
+            raise ValueError(f"several channels ({', '.join(rest)}); say which to analyse "
+                             f"under 'signal channel'")
+        sig = rest[0]
+    return sig, dapi
+
+
+def _calibration(stack, params: Params, label: str, warn) -> "tuple[float, float]":
+    px, dz = stack.pixel_size_um, stack.z_step_um
+    if px is None:
+        if not params.pixel_size_um:
+            raise ValueError("the pixel size is not recorded in the file; enter it under "
+                             "Calibration (µm per pixel in the sample)")
+        px = params.pixel_size_um
+    elif params.pixel_size_um and abs(px - params.pixel_size_um) > 0.01 * px:
+        warn(f"{label}: the file records {px:.4g} µm pixels; the calibration setting "
+             f"({params.pixel_size_um:g}) is only used for files that do not record it")
+    if stack.n_z > 1 and dz is None:
+        if not params.z_step_um:
+            raise ValueError("the z step is not recorded in the file; enter it under "
+                             "Calibration")
+        dz = params.z_step_um
+    return float(px), float(dz or params.z_step_um or 0.2)
+
+
+def prepare_unit(unit: Unit, params: Params, psfs: PSFProvider, on_warning=None,
+                 progress=None) -> list:
+    """Read, deconvolve and project one unit.  Returns a list of 'prep' dicts: one,
+    or one per slice when ``z_projection`` is 'each'."""
+    label = unit.label
+    warn = on_warning or (lambda m: None)
+    sig_name, dapi_name = _choose_channels(unit, params)
+    st = unit.channels[sig_name]
+    for n in st.notes:
+        warn(f"{label}: {n}")
+    px, dz = _calibration(st, params, label, warn)
+    data = st.load().astype(np.float32)
+    bits = st.bit_depth or (16 if data.dtype == np.uint16 else None)
+    raw = np.asarray(st.data)
+    top = (2 ** int(bits) - 1) if (bits and np.issubdtype(raw.dtype, np.integer)) else None
+    sat = int((raw >= top).any(axis=0).sum()) if top else -1
+    bg = D.estimate_background(data)
+    info = {"source": "none", "sa_waves": float("nan"), "fwhm": {}}
+    if params.deconvolve:
+        pr = psfs.get(data, px, dz, label)
+        psf = pr["psf"]
+        D.GPU_MODE = params.gpu
+        decon = D.richardson_lucy_tiled(data, psf, n_iter=params.decon_iterations,
+                                        background=bg, noise=params.noise,
+                                        progress=progress)
+        f = D.psf_fwhm(psf if psf.shape[0] > 1 else np.repeat(psf, 3, axis=0), px, dz or 1.0)
+        info = {"source": pr["source"], "sa_waves": pr["sa_waves"], "fwhm": f, "psf": psf,
+                "device": D.LAST_DEVICE}
+    else:
+        decon = np.maximum(data - bg, 0)
+    raw_proj = np.maximum(data.max(axis=0) - bg, 0)
+
+    dapi_proj = None
+    if dapi_name:
+        ds = unit.channels[dapi_name]
+        dd = ds.load().astype(np.float32)
+        if dd.shape[-2:] != data.shape[-2:]:
+            raise ValueError(f"the DAPI stack is {dd.shape[-2:]} pixels, the signal "
+                             f"stack {data.shape[-2:]}")
+        dapi_proj = ndi.gaussian_filter(np.maximum(dd.max(axis=0) - D.estimate_background(dd), 0), 1.0)
+
+    acq = SimpleNamespace(pixel_size_nm=px * 1000.0, z_step_um=dz, n_z=data.shape[0],
+                          bands=[], bit_depth=[bits] if bits else [])
+    if params.z_projection == "each" and data.shape[0] > 1:
+        planes = [(decon[z], f"{label} [z{z + 1}]", z) for z in range(data.shape[0])]
+    elif params.z_projection == "sum":
+        planes = [(decon.sum(axis=0), label, None)]
+    else:
+        planes = [(decon.max(axis=0), label, None)]
+    preps = []
+    for img, lab, z in planes:
+        img = np.asarray(img, np.float32)
+        seg = subtract_background(img, params.background_radius_um, acq.pixel_size_nm)
+        whole = np.ones(img.shape, bool)
+        med, sig = roi_robust_stats(seg, whole)
+        left = dapi_proj if dapi_proj is not None else raw_proj
+        prep = {"path": unit.source, "label": lab, "acq": acq,
+                "check": {"warnings": [], "refuse": False},
+                "gfp": img, "gfp_seg": seg, "autofluor": left, "roi_smoothed": left,
+                "roi_auto": whole, "roi_threshold_auto": float("nan"),
+                "puncta_threshold_auto": float(med + params.puncta_k_sigma * sig),
+                "residual": None, "raw_max": float(data.max()), "saturated_px": sat,
+                "n_spikes": 0, "draw_only": True, "signal_name": sig_name,
+                "left_title": (f"{dapi_name} (gut granules)" if dapi_proj is not None
+                               else f"{sig_name} before deconvolution"),
+                "dapi": dapi_proj, "raw_proj": raw_proj if z is None else np.maximum(data[z] - bg, 0),
+                "background": bg, "decon": info, "z": z, "n_z": data.shape[0],
+                "decon_stack": decon if (params.save_deconvolved_stack and z in (None, 0)) else None,
+                "channel": sig_name, "dapi_channel": dapi_name or ""}
+        if dapi_proj is not None:
+            prep["exclude_fn"] = (lambda roi, _d=dapi_proj: granule_mask(_d, roi, params, acq.pixel_size_nm))
+        preps.append(prep)
+    return preps
+
+
+def granule_mask(dapi: np.ndarray, roi: np.ndarray, params: Params, pixel_size_nm: float) -> np.ndarray:
+    """Autofluorescent gut granules in the DAPI channel: Otsu's threshold of the DAPI
+    signal inside the outline (granules against tissue), never below median + k·SD
+    (so tissue without granules loses nothing), cleaned of specks and dilated a
+    little."""
+    if dapi is None or not roi.any():
+        return np.zeros(roi.shape, bool)
+    from skimage.filters import threshold_otsu
+    med, sig = roi_robust_stats(dapi, roi)
+    v = dapi[roi]
+    try:
+        t_otsu = float(threshold_otsu(v)) if np.ptp(v) > 0 else float("inf")
+    except ValueError:
+        t_otsu = float("inf")
+    thr = max(t_otsu, med + params.granule_k_sigma * sig)
+    m = (dapi > thr) & roi
+    px_um2 = (pixel_size_nm / 1000.0) ** 2
+    m = remove_small(m, max(int(params.granule_min_area_um2 / px_um2), 1))
+    r = params.granule_dilate_um / (pixel_size_nm / 1000.0)
+    if r >= 0.5:
+        m = ndi.binary_dilation(m, structure=_disk(int(round(r))))
+    return m & roi
+
+
+def _disk(r):
+    y, x = np.mgrid[-r:r + 1, -r:r + 1]
+    return (x * x + y * y) <= r * r
+
+
+def finish_image(prep: dict, params: Params, roi_threshold=None,
+                 puncta_threshold: "float | None" = None, mode: "str | None" = None,
+                 roi_mask: "np.ndarray | None" = None,
+                 puncta_upper: "float | None" = None, classifier=None,
+                 prob_cut: "float | None" = None) -> dict:
+    """Measure a prepared image inside its hand-drawn outline."""
+    if roi_mask is None:
+        raise ValueError("no outline was drawn for this image")
+    acq = prep["acq"]
+    img = prep["gfp"]
+    seg = prep.get("gfp_seg", img)
+    outline = np.asarray(roi_mask, bool)
+    if outline.shape != img.shape:
+        raise ValueError(f"the drawn outline is {outline.shape}, the image {img.shape}")
+    gran = (granule_mask(prep["dapi"], outline, params, acq.pixel_size_nm)
+            if prep.get("dapi") is not None else np.zeros(img.shape, bool))
+    roi = outline & ~gran
+    manual = puncta_threshold is not None or puncta_upper is not None or classifier is not None
+    med, sig = roi_robust_stats(seg, roi)
+    if puncta_threshold is None:
+        k_eff = params.puncta_k_sigma
+        p_thr = med + k_eff * sig if roi.any() else None
+    else:
+        p_thr = float(puncta_threshold)
+        k_eff = (p_thr - med) / sig if sig and sig > 0 else float("nan")
+    px_um2 = (acq.pixel_size_nm / 1000.0) ** 2
+    if classifier is not None:
+        cut = classifier.cutoff if prob_cut is None else float(prob_cut)
+        lbl = classifier.segment(seg, roi, acq.pixel_size_nm, cut,
+                                 min_area_um2=params.puncta_min_area_um2,
+                                 smooth_px=params.puncta_smooth_px)
+        puncta_thr, puncta_upper, k_eff = float("nan"), None, float("nan")
+    else:
+        cut = float("nan")
+        # objects are found in the whole outline (threshold from the granule-free part);
+        # any object touching a granule is part of that granule and is dropped below, so
+        # a granule cannot leave rims or fragments behind
+        lbl, puncta_thr = segment_puncta(seg, outline if gran.any() else roi, acq.pixel_size_nm,
+                                         k_sigma=params.puncta_k_sigma,
+                                         min_area_um2=params.puncta_min_area_um2,
+                                         smooth_px=params.puncta_smooth_px,
+                                         threshold=p_thr, upper=puncta_upper)
+    n_granule_objects = 0
+    if gran.any() and lbl.max():
+        touching = np.unique(lbl[ndi.binary_dilation(gran) & (lbl > 0)])
+        n_granule_objects = int(touching.size)
+        if touching.size:
+            lbl = lbl.copy()
+            lbl[np.isin(lbl, touching)] = 0
+            from skimage.segmentation import relabel_sequential   # keeps watershed splits
+            lbl = relabel_sequential(lbl)[0].astype(np.int32)
+    pm = measure_puncta(lbl, img, acq.pixel_size_nm)
+    s_in = img[roi]
+    outside = ~outline
+    punct_sum = float(img[(lbl > 0) & roi].sum())
+    dec = prep.get("decon", {})
+    fw = dec.get("fwhm", {}) or {}
+    row = {
+        "file": prep["label"], "path": prep["path"], "channel": prep.get("channel", ""),
+        "signal_mean_in": float(s_in.mean()) if s_in.size else float("nan"),
+        "signal_integrated_in": float(s_in.sum()),
+        "signal_p95_in": float(np.percentile(s_in, 95)) if s_in.size else float("nan"),
+        "signal_mean_out": float(img[outside].mean()) if outside.any() else float("nan"),
+        "signal_mean_in_incl_granules": float(img[outline].mean()) if outline.any() else float("nan"),
+        "roi_area_um2": float(outline.sum() * px_um2),
+        "roi_area_fraction": float(outline.mean()),
+        "granule_area_fraction": (float(gran.sum() / outline.sum()) if prep.get("dapi") is not None
+                                  and outline.any() else float("nan")),
+        "granule_objects_dropped": n_granule_objects if prep.get("dapi") is not None else float("nan"),
+        "n_puncta": int(lbl.max()),
+        "puncta_per_100um2": float(lbl.max() / (roi.sum() * px_um2) * 100) if roi.any() else float("nan"),
+        "puncta_area_um2_median": float(np.median(pm["area_um2"])) if pm["area_um2"].size else float("nan"),
+        "puncta_intensity_median": float(np.median(pm["mean_intensity"])) if pm["mean_intensity"].size else float("nan"),
+        "punctate_fraction_of_signal": float(punct_sum / s_in.sum()) if s_in.sum() > 0 else float("nan"),
+        "puncta_threshold": float(puncta_thr),
+        "puncta_threshold_upper": float(puncta_upper) if puncta_upper is not None else float("nan"),
+        "threshold_mode": (mode or "manual") if manual else "auto",
+        "puncta_method": "classifier" if classifier is not None else "threshold",
+        "classifier_cutoff": cut,
+        "background_radius_um": float(params.background_radius_um),
+        "outline_mode": "drawn",
+        "roi_threshold": float("nan"), "roi_threshold_auto": float("nan"),
+        "puncta_threshold_auto": float(med + params.puncta_k_sigma * sig) if roi.any() else float("nan"),
+        "puncta_k_sigma_effective": float(k_eff),
+        # acquisition / deconvolution
+        "pixel_size_nm": acq.pixel_size_nm,
+        "z_step_um": float(acq.z_step_um),
+        "n_z": int(prep.get("n_z", 1)),
+        "z_projection": params.z_projection if prep.get("z") is None else f"slice {prep['z'] + 1}",
+        "camera_background": float(prep.get("background", float("nan"))),
+        "raw_max": prep["raw_max"], "raw_saturated_px": prep["saturated_px"],
+        "deconvolution": dec.get("source", "none") if params.deconvolve else "none",
+        "decon_iterations": int(params.decon_iterations) if params.deconvolve else 0,
+        "decon_noise": params.noise if params.deconvolve else "",
+        "decon_device": dec.get("device", "") if params.deconvolve else "",
+        "psf_sa_waves": float(dec.get("sa_waves", float("nan"))),
+        "psf_fwhm_lateral_nm": float(fw.get("lateral_um", float("nan"))) * 1000.0,
+        "psf_fwhm_axial_nm": float(fw.get("axial_um", float("nan"))) * 1000.0,
+        "dapi_channel": prep.get("dapi_channel", ""),
+    }
+    if params.shape_factors:
+        sf = shape_factors(seg, roi, acq.pixel_size_nm,
+                           k_sigma=k_eff if np.isfinite(k_eff) else params.puncta_k_sigma,
+                           min_area_um2=params.puncta_min_area_um2,
+                           smooth_px=params.puncta_smooth_px,
+                           mask=(lbl > 0) if classifier is not None else None)
+        row.update({f"shape_{k}": v for k, v in sf.items()})
+        if params.shape_stability and classifier is None:
+            kc = k_eff if (puncta_threshold is not None and np.isfinite(k_eff)) else 2.5
+            ss = stability_scan(seg, roi, acq.pixel_size_nm,
+                                k_values=tuple(max(kc + d, 0.1) for d in (-0.5, -0.25, 0.0, 0.25, 0.5, 1.0)),
+                                min_area_um2=params.puncta_min_area_um2,
+                                smooth_px=params.puncta_smooth_px)
+            for m in ("tubule_length_per_area", "mean_branch_length_um", "junctions_per_um",
+                      "tubularity_index"):
+                row[f"shape_{m}_cv"] = ss[m]["cv"]
+    return {"row": row, "gfp": img, "roi": outline, "granules": gran, "labels": lbl,
+            "acq": acq, "per_object": pm, "prep": prep}
+
+
+# --------------------------------------------------------------------------- #
+# outputs
+
+def _imwrite(path, arr, px_um, z_um=None):
+    px_per_cm = 1e4 / px_um
+    md = {"unit": "um", "axes": "ZYX" if arr.ndim == 3 else "YX"}
+    if z_um and arr.ndim == 3:
+        md["spacing"] = z_um
+    tifffile.imwrite(path, arr.astype(np.float32), imagej=True,
+                     resolution=(px_per_cm / 1e4, px_per_cm / 1e4), metadata=md)
+
+
+def save_outputs(result: dict, outdir: str, stem: str, params: Params) -> list:
+    os.makedirs(outdir, exist_ok=True)
+    written = []
+    prep = result["prep"]
+    px_um = result["acq"].pixel_size_nm / 1000.0
+    if params.save_tifs:
+        p = os.path.join(outdir, f"{stem}_deconvolved_projection.tif" if params.deconvolve
+                         else f"{stem}_projection.tif")
+        _imwrite(p, result["gfp"], px_um)
+        written.append(p)
+    if params.save_deconvolved_stack and params.deconvolve and prep.get("decon_stack") is not None:
+        p = os.path.join(outdir, f"{stem}_deconvolved_stack.tif")
+        _imwrite(p, prep["decon_stack"], px_um, result["acq"].z_step_um)
+        written.append(p)
+    if params.save_qc:
+        written.append(_qc_panel(result, outdir, stem, params))
+    return written
+
+
+def _qc_panel(result: dict, outdir: str, stem: str, params: Params) -> str:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    prep = result["prep"]
+    img, roi, lbl = result["gfp"], result["roi"], result["labels"]
+    raw = prep["raw_proj"]
+    psf = prep.get("decon", {}).get("psf")
+    n = 4 if psf is not None and psf.shape[0] > 1 else 3
+    fig, axs = plt.subplots(1, n, figsize=(4.6 * n, 4.8),
+                            gridspec_kw={"width_ratios": [1, 1, 1, 0.45][:n]})
+    hi = lambda im: max(float(np.percentile(im[roi] if roi.any() else im, 99.7)), 1e-6)
+    axs[0].imshow(raw, cmap="gray", vmin=0, vmax=hi(raw))
+    axs[0].contour(roi, levels=[0.5], colors="#2f8f4e", linewidths=1.0)
+    axs[0].set_title(f"{prep.get('channel', '')} before deconvolution", fontsize=9, loc="left")
+    axs[1].imshow(img, cmap="gray", vmin=0, vmax=hi(img))
+    axs[1].contour(roi, levels=[0.5], colors="#2f8f4e", linewidths=1.0)
+    if lbl.max():
+        axs[1].contour(lbl > 0, levels=[0.5], colors="#d6336c", linewidths=0.6)
+    r = result["row"]
+    axs[1].set_title(("deconvolved" if params.deconvolve else "background-subtracted")
+                     + f", puncta outlined\n{r['n_puncta']} puncta, "
+                     f"{r['puncta_per_100um2']:.1f} per 100 µm²", fontsize=9, loc="left")
+    if prep.get("dapi") is not None:
+        d = prep["dapi"]
+        axs[2].imshow(d, cmap="Blues_r", vmin=0, vmax=hi(d))
+        if result["granules"].any():
+            axs[2].contour(result["granules"], levels=[0.5], colors="#f59f00", linewidths=0.6)
+        axs[2].set_title(f"{prep.get('dapi_channel', 'DAPI')}: granules excluded "
+                         f"({r['granule_area_fraction'] * 100:.1f}% of outline)", fontsize=9, loc="left")
+    else:
+        crop = img * roi
+        axs[2].imshow(crop, cmap="magma", vmin=0, vmax=hi(img))
+        axs[2].set_title("measured region", fontsize=9, loc="left")
+    if n == 4:
+        c = psf.shape[1] // 2
+        xz = psf[:, c, :]
+        dz = result["acq"].z_step_um
+        axs[3].imshow(xz ** 0.5, cmap="gray", aspect=dz / (result["acq"].pixel_size_nm / 1000.0))
+        f = prep["decon"]["fwhm"]
+        axs[3].set_title(f"PSF (x-z, √)\n{prep['decon']['source']}\nFWHM "
+                         f"{f.get('lateral_um', float('nan')) * 1000:.0f} / "
+                         f"{f.get('axial_um', float('nan')) * 1000:.0f} nm", fontsize=8, loc="left")
+    for ax in axs:
+        ax.set_xticks([]); ax.set_yticks([])
+    px_um = result["acq"].pixel_size_nm / 1000.0
+    h, w = img.shape
+    bar = 10.0 if w * px_um > 40 else 2.0
+    axs[0].plot([0.03 * w, 0.03 * w + bar / px_um], [0.95 * h, 0.95 * h], lw=3, color="w")
+    axs[0].text(0.03 * w, 0.92 * h, f"{bar:g} µm", color="w", fontsize=8)
+    fig.suptitle(stem, fontsize=10)
+    fig.tight_layout()
+    p = os.path.join(outdir, f"{stem}_QC.png")
+    fig.savefig(p, dpi=120)
+    plt.close(fig)
+    return p
+
+
+def write_run_settings(path: str, params: Params, psf_desc: str, units: list,
+                       conditions: dict, warnings_seen: list, thresholds_used: list):
+    with open(path, "w") as fh:
+        fh.write(f"{APP_NAME} version {__version__}\n")
+        fh.write(f"run finished     {_dt.datetime.now().isoformat(timespec='seconds')}\n\n")
+        fh.write("DECONVOLUTION\n")
+        fh.write(f"  {psf_desc}\n")
+        if params.deconvolve:
+            fh.write(f"  Richardson-Lucy (accelerated), {params.decon_iterations} iterations, "
+                     f"noise regularisation '{params.noise}'; camera background removed\n")
+            fh.write(f"  computed on: {D.LAST_DEVICE or 'CPU'}\n")
+        fh.write("\nPARAMETERS\n")
+        for k, v in params.to_dict().items():
+            fh.write(f"  {k:28s} {v}\n")
+        fh.write("\nIMAGES\n")
+        for u in units:
+            fh.write(f"  {u.label}  [{conditions.get(u.source, '')}]  channels: "
+                     + ", ".join(f"{n} ({os.path.basename(s.path)})" for n, s in u.channels.items())
+                     + "\n")
+        fh.write("\nOUTLINES AND THRESHOLDS (see thresholds.csv)\n")
+        for t in thresholds_used:
+            fh.write(f"  {t['file']}: outline {t.get('outline_mask', '')}; puncta "
+                     f"{t.get('puncta_method')} {t.get('puncta_threshold')}\n")
+        if warnings_seen:
+            fh.write("\nWARNINGS\n")
+            for w in warnings_seen:
+                fh.write(f"  {w}\n")

@@ -1,0 +1,390 @@
+"""Where the deconvolution's arithmetic runs: an NVIDIA GPU (CUDA, through CuPy), an
+Apple GPU (Metal, through MLX or PyTorch), or the CPU (NumPy/SciPy, all cores).
+
+The Richardson-Lucy loop needs only a handful of operations - real FFTs, element-wise
+arithmetic, a lower clamp, sums, and finite differences - so each back end supplies
+those few, and ``deconv.richardson_lucy`` runs the same loop on any of them.
+
+Choose with ``select(mode)``: 'auto' (a GPU when one works, else the CPU) or 'cpu'.
+The environment variable WORMENDOSOME_GPU=off forces the CPU.  A GPU back end is used
+only after it has run a small test convolution and matched the CPU result.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+import numpy as np
+
+
+# --------------------------------------------------------------------------- #
+# bundled CUDA libraries (Windows build): make them findable before CuPy loads
+
+def _prepare_bundled_cuda():
+    base = getattr(sys, "_MEIPASS", None)
+    if not base:
+        return
+    cuda = os.path.join(base, "cuda")
+    binp = os.path.join(cuda, "bin")
+    if os.path.isdir(binp):
+        os.environ.setdefault("CUDA_PATH", cuda)
+        if hasattr(os, "add_dll_directory"):
+            try:
+                os.add_dll_directory(binp)
+            except OSError:
+                pass
+        os.environ["PATH"] = binp + os.pathsep + os.environ.get("PATH", "")
+
+
+# --------------------------------------------------------------------------- #
+# back ends
+
+class _Backend:
+    name = "cpu"
+    is_gpu = False
+    description = ""
+
+    # every back end provides these
+    def arr(self, a):            # numpy -> device float32
+        raise NotImplementedError
+
+    def np(self, x):             # device -> numpy
+        raise NotImplementedError
+
+    def rfftn(self, x):
+        raise NotImplementedError
+
+    def irfftn(self, X, shape):
+        raise NotImplementedError
+
+    def conj(self, X):
+        raise NotImplementedError
+
+    def clamp_min(self, x, v):
+        raise NotImplementedError
+
+    def sum(self, x) -> float:
+        raise NotImplementedError
+
+    def cat(self, parts, axis):
+        raise NotImplementedError
+
+    def zeros_like(self, x):
+        raise NotImplementedError
+
+    def sqrt(self, x):
+        raise NotImplementedError
+
+    def sync(self):
+        pass
+
+    def grad(self, x, axis):
+        """Central differences with one-sided ends, as numpy.gradient."""
+        n = x.shape[axis]
+        if n < 2:
+            return self.zeros_like(x)
+
+        def sl(a, b):
+            idx = [slice(None)] * 3
+            idx[axis] = slice(a, b)
+            return x[tuple(idx)]
+        first = sl(1, 2) - sl(0, 1)
+        last = sl(n - 1, n) - sl(n - 2, n - 1)
+        if n == 2:
+            return self.cat([first, last], axis)
+        mid = (sl(2, n) - sl(0, n - 2)) * 0.5
+        return self.cat([first, mid, last], axis)
+
+
+class NumpyBackend(_Backend):
+    name = "cpu"
+
+    def __init__(self):
+        try:
+            import scipy.fft as fft
+            self._fft, self._kw = fft, {"workers": -1}
+        except Exception:  # pragma: no cover
+            self._fft, self._kw = np.fft, {}
+        self.description = f"CPU ({os.cpu_count() or 1} cores)"
+
+    def arr(self, a):
+        return np.asarray(a, np.float32)
+
+    def np(self, x):
+        return np.asarray(x)
+
+    def rfftn(self, x):
+        return self._fft.rfftn(x, **self._kw)
+
+    def irfftn(self, X, shape):
+        return self._fft.irfftn(X, s=shape, **self._kw).astype(np.float32, copy=False)
+
+    def conj(self, X):
+        return np.conj(X)
+
+    def clamp_min(self, x, v):
+        return np.maximum(x, np.float32(v))
+
+    def sum(self, x):
+        return float(np.sum(x, dtype=np.float64))
+
+    def cat(self, parts, axis):
+        return np.concatenate(parts, axis=axis)
+
+    def zeros_like(self, x):
+        return np.zeros_like(x)
+
+    def sqrt(self, x):
+        return np.sqrt(x)
+
+
+class CupyBackend(_Backend):
+    name = "cuda"
+    is_gpu = True
+
+    def __init__(self):
+        _prepare_bundled_cuda()
+        import cupy as cp
+        n = cp.cuda.runtime.getDeviceCount()
+        if n < 1:
+            raise RuntimeError("no NVIDIA GPU found")
+        self.cp = cp
+        props = cp.cuda.runtime.getDeviceProperties(0)
+        name = props["name"].decode() if isinstance(props["name"], bytes) else str(props["name"])
+        mem = cp.cuda.Device(0).mem_info[1] / 2 ** 30
+        self.description = f"NVIDIA {name} ({mem:.0f} GB, CUDA)"
+        self.free_bytes = lambda: cp.cuda.Device(0).mem_info[0]
+
+    def arr(self, a):
+        return self.cp.asarray(np.asarray(a, np.float32))
+
+    def np(self, x):
+        return self.cp.asnumpy(x)
+
+    def rfftn(self, x):
+        return self.cp.fft.rfftn(x)
+
+    def irfftn(self, X, shape):
+        return self.cp.fft.irfftn(X, s=shape).astype(self.cp.float32, copy=False)
+
+    def conj(self, X):
+        return self.cp.conj(X)
+
+    def clamp_min(self, x, v):
+        return self.cp.maximum(x, self.cp.float32(v))
+
+    def sum(self, x):
+        return float(self.cp.sum(x, dtype=self.cp.float64))
+
+    def cat(self, parts, axis):
+        return self.cp.concatenate(parts, axis=axis)
+
+    def zeros_like(self, x):
+        return self.cp.zeros_like(x)
+
+    def sqrt(self, x):
+        return self.cp.sqrt(x)
+
+    def sync(self):
+        self.cp.cuda.Stream.null.synchronize()
+
+    def release(self):
+        self.cp.get_default_memory_pool().free_all_blocks()
+
+
+class MLXBackend(_Backend):
+    name = "metal"
+    is_gpu = True
+
+    def __init__(self):
+        import mlx.core as mx
+        if not mx.metal.is_available():
+            raise RuntimeError("Metal is not available")
+        mx.set_default_device(mx.gpu)
+        self.mx = mx
+        try:
+            info = mx.metal.device_info()
+            dev = info.get("device_name", "Apple GPU")
+            mem = info.get("memory_size", 0) / 2 ** 30
+            self.description = f"{dev} ({mem:.0f} GB unified memory, Metal via MLX)"
+        except Exception:
+            self.description = "Apple GPU (Metal via MLX)"
+
+    def arr(self, a):
+        return self.mx.array(np.asarray(a, np.float32))
+
+    def np(self, x):
+        self.mx.eval(x)
+        return np.asarray(x)
+
+    def rfftn(self, x):
+        return self.mx.fft.rfftn(x)
+
+    def irfftn(self, X, shape):
+        return self.mx.fft.irfftn(X, s=list(shape), axes=list(range(len(shape)))).astype(self.mx.float32)
+
+    def conj(self, X):
+        return self.mx.conjugate(X)
+
+    def clamp_min(self, x, v):
+        return self.mx.maximum(x, v)
+
+    def sum(self, x):
+        s = self.mx.sum(x)
+        self.mx.eval(s)
+        return float(s.item())
+
+    def cat(self, parts, axis):
+        return self.mx.concatenate(parts, axis=axis)
+
+    def zeros_like(self, x):
+        return self.mx.zeros_like(x)
+
+    def sqrt(self, x):
+        return self.mx.sqrt(x)
+
+    def sync(self):
+        self.mx.synchronize() if hasattr(self.mx, "synchronize") else None
+
+
+class TorchBackend(_Backend):
+    is_gpu = True
+
+    def __init__(self, device: str):
+        import torch
+        self.torch = torch
+        if device == "mps":
+            if not torch.backends.mps.is_available():
+                raise RuntimeError("Metal (MPS) is not available")
+            self.name = "metal"
+            self.description = "Apple GPU (Metal via PyTorch)"
+        else:
+            if not torch.cuda.is_available():
+                raise RuntimeError("no CUDA GPU")
+            self.name = "cuda"
+            p = torch.cuda.get_device_properties(0)
+            self.description = f"NVIDIA {p.name} ({p.total_memory / 2 ** 30:.0f} GB, CUDA via PyTorch)"
+        self.dev = torch.device(device)
+
+    def arr(self, a):
+        return self.torch.from_numpy(np.ascontiguousarray(a, np.float32)).to(self.dev)
+
+    def np(self, x):
+        return x.detach().to("cpu").numpy()
+
+    def rfftn(self, x):
+        return self.torch.fft.rfftn(x)
+
+    def irfftn(self, X, shape):
+        return self.torch.fft.irfftn(X, s=tuple(shape)).to(self.torch.float32)
+
+    def conj(self, X):
+        return self.torch.conj(X)
+
+    def clamp_min(self, x, v):
+        return self.torch.clamp(x, min=float(v))
+
+    def sum(self, x):
+        return float(x.sum(dtype=self.torch.float32).item())
+
+    def cat(self, parts, axis):
+        return self.torch.cat(parts, dim=axis)
+
+    def zeros_like(self, x):
+        return self.torch.zeros_like(x)
+
+    def sqrt(self, x):
+        return self.torch.sqrt(x)
+
+    def sync(self):
+        if self.dev.type == "mps":
+            self.torch.mps.synchronize()
+        elif self.dev.type == "cuda":
+            self.torch.cuda.synchronize()
+
+
+# --------------------------------------------------------------------------- #
+# choosing one
+
+_CPU = None
+_CHOSEN = {}
+_NOTES = []
+
+
+def cpu() -> _Backend:
+    global _CPU
+    if _CPU is None:
+        _CPU = NumpyBackend()
+    return _CPU
+
+
+def _candidates():
+    if sys.platform == "darwin":
+        return [("MLX", MLXBackend, ()), ("PyTorch", TorchBackend, ("mps",))]
+    return [("CuPy", CupyBackend, ()), ("PyTorch", TorchBackend, ("cuda",))]
+
+
+def _check(b: _Backend) -> None:
+    """A small convolution on the GPU must match the CPU before the GPU is used."""
+    rng = np.random.default_rng(0)
+    x = rng.random((12, 40, 36), dtype=np.float32)
+    k = rng.random((12, 40, 36), dtype=np.float32)
+    c = cpu()
+    ref = c.irfftn(c.rfftn(x) * c.conj(c.rfftn(k)), x.shape)
+    got = b.np(b.irfftn(b.rfftn(b.arr(x)) * b.conj(b.rfftn(b.arr(k))), x.shape))
+    err = float(np.max(np.abs(got - ref)) / np.max(np.abs(ref)))
+    if not np.isfinite(err) or err > 1e-4:
+        raise RuntimeError(f"GPU result differs from the CPU result (relative error {err:.1e})")
+
+
+def select(mode: str = "auto") -> _Backend:
+    """The back end to use: 'auto' tries the GPU, 'cpu' never does."""
+    mode = (mode or "auto").lower()
+    if os.environ.get("WORMENDOSOME_GPU", "").lower() in ("0", "off", "no", "cpu"):
+        mode = "cpu"
+    if mode == "cpu":
+        return cpu()
+    if "auto" in _CHOSEN:
+        return _CHOSEN["auto"]
+    chosen = None
+    for label, cls, args in _candidates():
+        try:
+            b = cls(*args)
+            _check(b)
+            chosen = b
+            break
+        except ImportError:
+            _NOTES.append(f"{label} not installed")
+        except Exception as exc:  # noqa: BLE001 - any failure means: not this one
+            _NOTES.append(f"{label}: {str(exc).splitlines()[0][:160]}")
+    _CHOSEN["auto"] = chosen or cpu()
+    return _CHOSEN["auto"]
+
+
+def notes() -> list:
+    """Why GPU back ends were not used (for the log and the self-test)."""
+    return list(_NOTES)
+
+
+def cuda_library_report() -> str:
+    """For the Windows self-test: are the bundled CUDA libraries loadable (this works
+    without a GPU, so a build machine can check the bundle)."""
+    try:
+        _prepare_bundled_cuda()
+        import cupy as cp
+    except Exception as exc:  # noqa: BLE001
+        return f"CuPy not available ({str(exc).splitlines()[0][:120]})"
+    parts = [f"CuPy {cp.__version__}"]
+    try:
+        v = cp.cuda.runtime.runtimeGetVersion()
+        parts.append(f"CUDA runtime {v // 1000}.{(v % 1000) // 10}")
+    except Exception as exc:  # noqa: BLE001
+        parts.append(f"CUDA runtime NOT loadable ({str(exc).splitlines()[0][:80]})")
+    try:
+        from cupy.cuda import nvrtc
+        maj, mnr = nvrtc.getVersion()
+        parts.append(f"NVRTC {maj}.{mnr}")
+    except Exception as exc:  # noqa: BLE001
+        parts.append(f"NVRTC NOT loadable ({str(exc).splitlines()[0][:80]})")
+    return ", ".join(parts)
