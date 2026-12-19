@@ -395,7 +395,15 @@ def cuda_library_report() -> str:
     except Exception as exc:  # noqa: BLE001
         msg = " ".join(l.strip() for l in str(exc).splitlines() if l.strip() and set(l.strip()) != {"="})
         i = msg.find("DLL dependencies")
-        detail = msg[i:i + 1500] if i >= 0 else msg[:600]
+        if i >= 0:
+            import re as _re
+            deps = _re.findall(r"(\S+\.dll)\s*->\s*(\S*)", msg[i:], flags=_re.I)
+            bad = [f"{d} -> {p or 'NOT FOUND'}" for d, p in deps
+                   if not p or not os.path.exists(p.rstrip(")"))]
+            detail = "unresolved DLLs: " + (", ".join(bad) if bad else "none listed") + \
+                     " | all: " + ", ".join(d for d, _ in deps)
+        else:
+            detail = msg[:600]
         return f"CuPy not available ({type(exc).__name__}: {detail})"
     parts = [f"CuPy {cp.__version__}"]
     try:
