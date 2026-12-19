@@ -21,20 +21,49 @@ import numpy as np
 # --------------------------------------------------------------------------- #
 # bundled CUDA libraries (Windows build): make them findable before CuPy loads
 
+_PRELOAD_FAILURES = {}
+_PREPARED = False
+
+
 def _prepare_bundled_cuda():
+    """Point CuPy at the CUDA libraries bundled with the Windows build and load them
+    up front (in whatever order their own dependencies allow), so that CuPy's modules
+    find them already in the process."""
+    global _PREPARED
+    if _PREPARED:
+        return
+    _PREPARED = True
     base = getattr(sys, "_MEIPASS", None)
     if not base:
         return
     cuda = os.path.join(base, "cuda")
     binp = os.path.join(cuda, "bin")
-    if os.path.isdir(binp):
-        os.environ.setdefault("CUDA_PATH", cuda)
-        if hasattr(os, "add_dll_directory"):
+    if not os.path.isdir(binp):
+        return
+    os.environ["CUDA_PATH"] = cuda
+    if hasattr(os, "add_dll_directory"):
+        try:
+            os.add_dll_directory(binp)
+        except OSError:
+            pass
+    os.environ["PATH"] = binp + os.pathsep + os.environ.get("PATH", "")
+    if sys.platform != "win32":
+        return
+    import ctypes
+    pending = sorted(f for f in os.listdir(binp) if f.lower().endswith(".dll"))
+    errors = {}
+    for _ in range(len(pending) + 1):          # retry until no DLL loads any more
+        progress = False
+        for f in list(pending):
             try:
-                os.add_dll_directory(binp)
-            except OSError:
-                pass
-        os.environ["PATH"] = binp + os.pathsep + os.environ.get("PATH", "")
+                ctypes.WinDLL(os.path.join(binp, f))
+                pending.remove(f)
+                progress = True
+            except OSError as exc:
+                errors[f] = str(exc)
+        if not pending or not progress:
+            break
+    _PRELOAD_FAILURES.update({f: errors.get(f, "") for f in pending})
 
 
 # --------------------------------------------------------------------------- #
@@ -404,6 +433,12 @@ def cuda_library_report() -> str:
                      " | all: " + ", ".join(d for d, _ in deps)
         else:
             detail = msg[:600]
+        j = msg.find("Original error")
+        if j >= 0:
+            detail = msg[j:j + 300] + " | " + detail
+        if _PRELOAD_FAILURES:
+            detail += " | DLLs that would not load: " + "; ".join(
+                f"{k}: {v[:120]}" for k, v in _PRELOAD_FAILURES.items())
         return f"CuPy not available ({type(exc).__name__}: {detail})"
     parts = [f"CuPy {cp.__version__}"]
     try:
