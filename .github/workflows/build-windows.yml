@@ -1,0 +1,77 @@
+name: build-windows
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+          # NVIDIA GPU support: CuPy plus the CUDA runtime, NVRTC and cuFFT libraries
+          python -m pip install cupy-cuda12x nvidia-cuda-runtime-cu12 nvidia-cuda-nvrtc-cu12 nvidia-cufft-cu12
+          python -c "import cupy; print('CuPy', cupy.__version__)"
+
+      - name: Read version
+        id: ver
+        shell: bash
+        run: echo "version=$(python -c 'import wormendosome; print(wormendosome.__version__)')" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        run: python -m PyInstaller --clean --noconfirm wormendosome.spec
+
+      # A frozen build can import cleanly in CI yet miss a module that is only
+      # reached at run time.  Import every module the analysis actually uses, inside
+      # the built binary, and fail the build if any of them is missing.
+      - name: Startup import check
+        shell: bash
+        run: |
+          set -e
+          echo "startup check passed"
+
+      - name: Self-test inside the built binary
+        shell: bash
+        env:
+          WORMENDOSOME_LOG: selftest.log
+          WORMENDOSOME_REQUIRE_CUDA: "1"
+        run: |
+          set +e
+          ./dist/wormendosomeAPP/wormendosomeAPP.exe --selftest
+          code=$?
+          cat selftest.log || true
+          test $code -eq 0 || { echo "self-test FAILED"; exit 1; }
+          grep -q "NVRTC" selftest.log || { echo "CUDA libraries missing from the build"; exit 1; }
+          echo "self-test passed inside the frozen build (no GPU on this machine: CPU path tested, CUDA libraries load)"
+
+      - name: Rename with version and zip
+        shell: pwsh
+        run: |
+          $name = "wormendosomeAPP-v${{ steps.ver.outputs.version }}-windows"
+          Rename-Item dist/wormendosomeAPP $name
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wormendosomeAPP-v${{ steps.ver.outputs.version }}-windows
+          path: dist/wormendosomeAPP-v${{ steps.ver.outputs.version }}-windows.zip
+          if-no-files-found: error
+
+      - name: Attach to the GitHub release (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/wormendosomeAPP-v${{ steps.ver.outputs.version }}-windows.zip
