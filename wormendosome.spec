@@ -24,9 +24,21 @@ if sys.platform == "win32":
         import cupy  # noqa: F401
         import nvidia
         from PyInstaller.utils.hooks import collect_submodules, collect_data_files
+        from importlib import metadata as _md0
+        _seen = set()
         for root in list(nvidia.__path__):
             for dll in glob.glob(os.path.join(root, "*", "bin", "*.dll")):
+                _seen.add(os.path.basename(dll).lower())
                 extra_binaries.append((dll, os.path.join("cuda", "bin")))
+        # every DLL shipped by the CUDA-library packages CuPy uses (cuTENSOR included)
+        for _dist in _md0.distributions():
+            _n = (_dist.metadata["Name"] or "").lower()
+            if _n.startswith(("nvidia-", "cutensor", "cuda-")):
+                for _f in (_dist.files or []):
+                    if str(_f).lower().endswith(".dll") and os.path.basename(str(_f)).lower() not in _seen:
+                        _seen.add(os.path.basename(str(_f)).lower())
+                        extra_binaries.append((str(_dist.locate_file(_f)), os.path.join("cuda", "bin")))
+        print("GPU build: CUDA libraries:", sorted(_seen))
         extra_hidden += collect_submodules("cupy") + collect_submodules("cupy_backends")
         extra_hidden += ["fastrlock", "fastrlock.rlock"]
         extra_datas += collect_data_files("cupy")      # headers its kernels compile against
