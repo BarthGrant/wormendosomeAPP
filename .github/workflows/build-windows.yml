@@ -25,6 +25,7 @@ jobs:
           # NVIDIA GPU support: CuPy plus the CUDA runtime, NVRTC and cuFFT libraries
           python -m pip install cupy-cuda12x nvidia-cuda-runtime-cu12 nvidia-cuda-nvrtc-cu12 nvidia-cufft-cu12
           python -c "import cupy; print('CuPy', cupy.__version__)"
+          python -c "import nvidia, glob, os; [print('CUDA DLL:', p) for r in nvidia.__path__ for p in glob.glob(os.path.join(r, '*', 'bin', '*.dll'))]"
 
       - name: Read version
         id: ver
@@ -32,7 +33,11 @@ jobs:
         run: echo "version=$(python -c 'import wormendosome; print(wormendosome.__version__)')" >> "$GITHUB_OUTPUT"
 
       - name: Build
-        run: python -m PyInstaller --clean --noconfirm wormendosome.spec
+        run: python -m PyInstaller --clean --noconfirm --log-level WARN wormendosome.spec
+
+      - name: List bundled CUDA files
+        shell: bash
+        run: ls -la dist/wormendosomeAPP/_internal/cuda/bin || echo "no CUDA folder in the build"
 
       # A frozen build can import cleanly in CI yet miss a module that is only
       # reached at run time.  Import every module the analysis actually uses, inside
