@@ -172,7 +172,8 @@ def _file_fingerprint(path: str) -> str:
     return f"{os.path.basename(path)}|{size}|{h.hexdigest()}"
 
 
-def decon_cache_key(stack_path: str, params: Params, px: float, dz: float) -> str:
+def decon_cache_key(stack_path: str, params: Params, px: float, dz: float,
+                    member: str = "") -> str:
     """Everything the deconvolution depends on.  The GPU / CPU choice is left out:
     both give the same result (they are checked to agree before a GPU is used)."""
     import hashlib
@@ -180,7 +181,7 @@ def decon_cache_key(stack_path: str, params: Params, px: float, dz: float) -> st
     psf_id = ""
     if params.psf_mode == "session" and params.psf_file:
         psf_id = _file_fingerprint(params.psf_file)
-    k = dict(v=DECON_CACHE_VERSION, stack=_file_fingerprint(stack_path),
+    k = dict(v=DECON_CACHE_VERSION, stack=_file_fingerprint(stack_path) + (f"|{member}" if member else ""),
              px=round(float(px), 6), dz=round(float(dz or 0), 6),
              psf_mode=params.psf_mode, psf=psf_id, na=params.na,
              n_immersion=params.n_immersion, em_nm=params.em_nm, ex_nm=params.ex_nm,
@@ -306,7 +307,7 @@ def prepare_unit(unit: Unit, params: Params, psfs: PSFProvider, on_warning=None,
     stem = stem or unit_stem(unit)
     if params.deconvolve and decon_dir:
         try:
-            key = decon_cache_key(st.path, params, px, dz)
+            key = decon_cache_key(st.path, params, px, dz, getattr(st, "member", ""))
             if params.reuse_deconvolutions:
                 saved = load_saved_deconvolution(decon_dir, stem, key, data.shape)
         except OSError:

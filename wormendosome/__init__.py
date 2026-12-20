@@ -2,5 +2,5 @@
 spinning-disk z-stacks (MetaMorph), with 3D deconvolution and hand-drawn tissue
 outlines."""
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 APP_NAME = "wormendosomeAPP"

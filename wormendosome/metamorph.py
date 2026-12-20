@@ -11,6 +11,10 @@ Three layouts are understood:
 * ``.tif`` / ``.tiff`` files: multi-page MetaSeries TIFFs (one z-stack per file), or
   plain multi-page TIFFs.
 
+Other microscope files are read by ``formats``: multi-channel TIFFs (FIJI/ImageJ
+hyperstacks, OME-TIFF; each channel becomes a stack), Nikon ``.nd2``, Zeiss ``.czi`` and
+Leica ``.lif`` (each position / scene / series becomes a unit).
+
 Loose stack files (not through an .nd) that belong together are paired by their names:
 ``Worm1_w1GFP.stk`` and ``Worm1_w2DAPI.stk`` are the GFP and DAPI channels of
 ``Worm1``.
@@ -47,10 +51,12 @@ class Stack:
     bit_depth: "int | None" = None
     wavelength_nm: "float | None" = None
     notes: list = field(default_factory=list)
+    member: str = ""                   # which part of a multi-image file, e.g. "scene 2, channel 1"
+    reader: object = field(default=None, repr=False, compare=False)   # () -> (Z, Y, X)
 
     def load(self) -> np.ndarray:
         if self.data is None:
-            self.data = _read_pixels(self.path)
+            self.data = self.reader() if self.reader is not None else _read_pixels(self.path)
         return self.data
 
 
@@ -70,12 +76,25 @@ class Unit:
 
 def _read_pixels(path: str) -> np.ndarray:
     import tifffile
+    axes = ""
     with tifffile.TiffFile(path) as tf:
         if len(tf.series) and tf.series[0].ndim >= 2:
             arr = tf.series[0].asarray()
+            axes = tf.series[0].axes
         else:
             arr = tf.asarray()
     arr = np.asarray(arr)
+    if axes and len(axes) == arr.ndim and arr.ndim > 3 and "S" not in axes:
+        # e.g. an ImageJ stack with time points: first time point, every z
+        from .formats import _zyx
+        ax = axes
+        if "Z" not in ax:
+            for a in "QI":
+                if a in ax:
+                    ax = ax.replace(a, "Z", 1)
+                    break
+        if "Z" in ax:
+            return _zyx(arr, ax, {"T": 0, "C": 0})
     if arr.ndim == 2:
         arr = arr[None]
     if arr.ndim > 3:                    # e.g. (T, Z, Y, X) or RGB: take a plain z-stack
@@ -160,7 +179,15 @@ def read_stack_info(path: str, channel: str = "") -> Stack:
         else:
             st.n_z = len(tf.pages)
             if tf.series and tf.series[0].ndim >= 3:
-                st.n_z = int(np.prod(tf.series[0].shape[:-2]))
+                ser = tf.series[0]
+                sz = dict(zip(ser.axes, ser.shape))
+                if "Z" in sz:
+                    st.n_z = int(sz["Z"])
+                    if sz.get("T", 1) > 1:
+                        st.notes.append(f"time series of {sz['T']} time points: only the "
+                                        f"first is used")
+                else:
+                    st.n_z = int(np.prod(ser.shape[:-2]))
             elif tf.series and tf.series[0].ndim == 2:
                 st.n_z = 1          # one plane (MetaMorph may add a second, non-image page)
             props = _flatten(_metaseries_props(page.description or ""))
@@ -314,9 +341,21 @@ def _split_wave(stem: str) -> "tuple[str, str]":
 
 
 def units_from_stacks(paths: list) -> list:
+    from .formats import units_from_tiff
     groups = {}
     order = []
+    whole = []                          # files that are units by themselves (with channels)
     for p in paths:
+        if p.lower().endswith((".tif", ".tiff")):
+            try:
+                us = units_from_tiff(p)
+            except ValueError:
+                raise
+            except Exception:
+                us = None
+            if us:
+                whole += us
+                continue
         stem = os.path.splitext(os.path.basename(p))[0]
         key, wave = _split_wave(stem)
         key = os.path.join(os.path.dirname(p), key)
@@ -329,7 +368,7 @@ def units_from_stacks(paths: list) -> list:
             name += "'"
         st.channel = name
         groups[key][name] = st
-    return [Unit(label=os.path.basename(k), channels=groups[k], source=k) for k in order]
+    return whole + [Unit(label=os.path.basename(k), channels=groups[k], source=k) for k in order]
 
 
 def find_units(paths: list, search_dirs=(), errors: "list | None" = None) -> list:
@@ -350,6 +389,15 @@ def find_units(paths: list, search_dirs=(), errors: "list | None" = None) -> lis
         for u in found:
             units.append(u)
             covered.update(os.path.abspath(s.path) for s in u.channels.values())
+    from .formats import MULTI_EXTS, units_from_multi
+    for p in paths:
+        if p.lower().endswith(MULTI_EXTS) and not _is_derived(p):
+            try:
+                units += units_from_multi(p)
+            except Exception as exc:
+                if errors is None:
+                    raise
+                errors.append((p, exc))
     loose = [p for p in paths if p.lower().endswith(STACK_EXTS)
              and os.path.abspath(p) not in covered and not _is_derived(p)]
     units += units_from_stacks(loose)
@@ -377,7 +425,8 @@ def collect_inputs(paths: list) -> list:
         if os.path.isdir(p):
             for root, _, fs in os.walk(p):
                 for f in sorted(fs):
-                    if f.lower().endswith((".nd",) + STACK_EXTS) and not f.startswith("."):
+                    if f.lower().endswith((".nd", ".nd2", ".czi", ".lif") + STACK_EXTS) \
+                            and not f.startswith("."):
                         out.append(os.path.join(root, f))
         else:
             out.append(p)
