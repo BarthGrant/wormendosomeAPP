@@ -129,6 +129,16 @@ class ThresholdReview:
                   font=("", 12, "bold")).pack(side="left")
         ttk.Label(head, text="   0. view   1. region   2. puncta   3. Accept",
                   foreground="#555").pack(side="left")
+        qc = prep.get("qc") or []
+        if qc:
+            bad = any(v == "bad" for _, v in qc)
+            ttk.Label(win, text=("Check this image: " if bad else "Note: ") +
+                      "; ".join(t for t, _ in qc) + (" - consider 'Exclude image...'"
+                                                     if bad else ""),
+                      foreground="#b00020" if bad else "#8a5a00", wraplength=1000,
+                      padding=(10, 2, 10, 0)).pack(fill="x")
+        self._auto_mask = None            # the last automatic outline, if one was made
+        self._auto_used = False
 
         # ---------------- view: centre on the cell, zoom, brightness ---------------- #
         # set once, then kept for the following images (and runs) until changed
@@ -172,6 +182,9 @@ class ThresholdReview:
             ttk.Radiobutton(reg, text=lab, variable=self.tool, value=val,
                             command=self._tool_changed).pack(side="left", padx=3)
         ttk.Button(reg, text="Clear drawing", command=self._clear).pack(side="left", padx=8)
+        if self.draw_only:
+            ttk.Button(reg, text="Auto outline", command=lambda: self._auto_outline(True)
+                       ).pack(side="left", padx=2)
         self.pen_note = ttk.Label(win, text="", foreground="#555", padding=(10, 2, 10, 0))
         self.pen_note.pack(fill="x")
 
@@ -217,6 +230,10 @@ class ThresholdReview:
         self.canvas.mpl_connect("motion_notify_event", self._paint_move)
         self.canvas.mpl_connect("button_release_event", self._paint_release)
         self.canvas.mpl_connect("scroll_event", self._scroll)
+        try:    # Tk 9 (Mac builds): the trackpad sends TouchpadScroll, not MouseWheel
+            self.canvas.get_tk_widget().bind("<TouchpadScroll>", self._touchpad_zoom)
+        except Exception:
+            pass
         self._applying_view = False
         self.ax1.callbacks.connect("xlim_changed", self._view_changed)
         self.ax1.callbacks.connect("ylim_changed", self._view_changed)
@@ -309,8 +326,7 @@ class ThresholdReview:
         self.p_info.grid(row=4, column=1, columnspan=3, sticky="w")
 
         ttk.Button(bar, text="Stop run", command=self._ask_stop).pack(side="left")
-        ttk.Button(bar, text="Skip this image",
-                   command=lambda: self._finish({"action": "skip"})).pack(side="left", padx=6)
+        ttk.Button(bar, text="Exclude image...", command=self._exclude).pack(side="left", padx=6)
         ttk.Button(bar, text="Accept  ⏎", command=self._accept).pack(side="right")
         self.auto_btn = ttk.Button(bar, text="Automatic for all remaining",
                                    command=lambda: self._finish({"action": "auto_rest"}))
@@ -330,6 +346,8 @@ class ThresholdReview:
         if prev:                                  # the zoom and place of the last image
             c = prev.get("centre", (0.5, 0.5))
             self._apply_view(float(prev.get("zoom", 1.0)), c[0] * self.W, c[1] * self.H)
+        if self.draw_only and getattr(params, "auto_outline", False):
+            self._auto_outline(False)
         # fit the screen: the figure shrinks with the window
         sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
         w, h = min(1150, sw - 60), min(940, sh - 90)
@@ -497,11 +515,14 @@ class ThresholdReview:
         z = self.session.get("view", {}).get("zoom", 1.0)
         self._apply_view(z * f, (x0 + x1) / 2, (y0 + y1) / 2)
 
-    def _scroll(self, ev):
-        """Mouse wheel: zoom about the pointer."""
+    def _scroll(self, ev, f=None):
+        """Mouse wheel (or trackpad): zoom about the pointer, in proportion to how far
+        it was turned, so small trackpad movements zoom smoothly."""
         if ev.inaxes not in (self.ax1, self.ax2) or ev.xdata is None:
             return
-        f = 1.25 if ev.button == "up" else 1 / 1.25
+        if f is None:
+            step = float(getattr(ev, "step", 0) or (1 if ev.button == "up" else -1))
+            f = 1.25 ** max(-1.0, min(1.0, step))
         x0, x1 = self.ax1.get_xlim()
         y0, y1 = self.ax1.get_ylim()
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
@@ -509,6 +530,106 @@ class ThresholdReview:
         nz = min(max(z * f, 1.0), 40.0)
         k = z / nz                                  # keep the point under the pointer still
         self._apply_view(nz, ev.xdata + (cx - ev.xdata) * k, ev.ydata + (cy - ev.ydata) * k)
+
+    def _touchpad_zoom(self, e):
+        dy = int(e.delta) & 0xFFFF
+        dy = dy - 0x10000 if dy >= 0x8000 else dy
+        if not dy:
+            return
+        w = self.canvas.get_tk_widget()
+        try:
+            x, y = self.canvas._event_mpl_coords(e)
+        except Exception:
+            r = self.fig.dpi / 72.0 if hasattr(self, "fig") else 1.0
+            x, y = e.x * r, (w.winfo_height() - e.y) * r
+        for ax in (self.ax1, self.ax2):
+            if ax.bbox.contains(x, y):
+                xd, yd = ax.transData.inverted().transform((x, y))
+                fake = type("E", (), {"inaxes": ax, "xdata": xd, "ydata": yd})()
+                self._scroll(fake, 1.006 ** max(-40, min(40, dy)))
+                break
+
+    def _drawn_is_auto(self) -> bool:
+        return self._auto_mask is not None and np.array_equal(self.drawn, self._auto_mask)
+
+    def _auto_outline(self, by_button: bool, near=None):
+        """Outline the cell body automatically: near ``near`` (row, col), else near the
+        centre of a zoomed view, else the brightest cell body in the image."""
+        from tkinter import messagebox
+        from .autooutline import auto_outline
+        if near is None:
+            v = self.session.get("view", {})
+            if v.get("zoom", 1.0) > 1.05:
+                x0, x1 = self.ax1.get_xlim()
+                y0, y1 = self.ax1.get_ylim()
+                near = ((y0 + y1) / 2, (x0 + x1) / 2)
+        if self.drawn.any() and not self._drawn_is_auto() and by_button:
+            if not messagebox.askyesno("Auto outline", "Replace the outline drawn so far "
+                                       "with an automatic one?", parent=self.win):
+                return
+        try:
+            m, seed = auto_outline(self.prep["gfp"], self.px_nm / 1000.0, near=near,
+                                   width_um=float(getattr(self.params, "auto_outline_width_um", 1.6)))
+        except Exception as exc:
+            self.pen_note.config(text=f"automatic outline failed: {exc}")
+            return
+        if not m.any():
+            self.pen_note.config(text="no cell body found here; click the cell (Centre) and "
+                                      "try again, or draw the outline")
+            return
+        self.drawn, self._auto_mask, self._auto_used = m, m.copy(), True
+        if self.mode.get() != "drawn":
+            self.mode.set("drawn")
+            self._mode_changed(redraw=False)
+        if self.session.get("view", {}).get("zoom", 1.0) < 1.05:
+            self._apply_view(3.0, float(seed[1]), float(seed[0]))
+        self._schedule()
+        if by_button or not self.first_view:
+            self.tool.set("add")
+            self._tool_changed()
+        self.pen_note.config(text="automatic outline: check it against the cell - "
+                                  "Add / Erase to correct it, or Clear and draw your own - then "
+                                  "Accept")
+
+    def _exclude(self):
+        """Leave this image out, with a reason that is recorded with the results."""
+        tk, ttk = self.tk, self.ttk
+        d = tk.Toplevel(self.win)
+        d.title("Exclude image")
+        d.transient(self.win)
+        f = ttk.Frame(d, padding=12)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text=f"Leave {self.name} out of the results because:").pack(anchor="w")
+        why = tk.StringVar(value="out of focus or blurred")
+        for r in ("out of focus or blurred", "damaged, dying or abnormal cell",
+                  "wrong cell or tissue / cell not in the field", "saturated",
+                  "too dim", "animal moved"):
+            ttk.Radiobutton(f, text=r, variable=why, value=r).pack(anchor="w")
+        orow = ttk.Frame(f)
+        orow.pack(anchor="w", pady=(4, 0))
+        ttk.Radiobutton(orow, text="other:", variable=why, value="__other").pack(side="left")
+        other = tk.StringVar()
+        ent = ttk.Entry(orow, textvariable=other, width=34)
+        ent.pack(side="left", padx=4)
+        ent.bind("<FocusIn>", lambda e: why.set("__other"))
+        b = ttk.Frame(f)
+        b.pack(fill="x", pady=(10, 0))
+
+        def ok():
+            r = other.get().strip() if why.get() == "__other" else why.get()
+            if not r:
+                ent.focus_set()
+                return
+            d.grab_release()
+            d.destroy()
+            self._finish({"action": "skip", "reason": r})
+        ttk.Button(b, text="Cancel", command=lambda: (d.grab_release(), d.destroy())).pack(side="right")
+        ttk.Button(b, text="Exclude", command=ok).pack(side="right", padx=6)
+        d.bind("<Return>", lambda e: ok())
+        d.bind("<Escape>", lambda e: (d.grab_release(), d.destroy()))
+        d.update_idletasks()
+        d.geometry(f"+{self.win.winfo_rootx() + 200}+{self.win.winfo_rooty() + 150}")
+        d.grab_set()
 
     def _view_set(self):
         """The view is chosen: keep it for the next images, and start the outline."""
@@ -534,6 +655,9 @@ class ThresholdReview:
             if z < 1.05:
                 z = 3.0                            # first click on a whole image: zoom in
             self._apply_view(z, ev.xdata, ev.ydata)
+            if (self.draw_only and getattr(self.params, "auto_outline", False)
+                    and (not self.drawn.any() or self._drawn_is_auto())):
+                self._auto_outline(False, near=(ev.ydata, ev.xdata))
             if not self.first_view:                # zoom already chosen: on to drawing
                 self._view_set()
             return
@@ -850,7 +974,8 @@ class ThresholdReview:
 
         area = self.drawn.sum() * self.px_um2 if self.mode.get() == "drawn" else roi.sum() * self.px_um2
         if self.mode.get() == "drawn":
-            how = ("drawn by hand" if self.drawn.any()
+            how = (("automatic outline" if self._drawn_is_auto() else "automatic outline, corrected"
+                    if self._auto_used else "drawn by hand") if self.drawn.any()
                    else f"nothing drawn yet: drag on the {self.sig_name} image")
             if self._excl is not None and self.drawn.any():
                 how += (f"; gut granules (orange, left) excluded: "
@@ -908,6 +1033,9 @@ class ThresholdReview:
                                    parent=self.win)
             return
         decision = {"action": "accept", **self._region_decision()}
+        decision["outline_how"] = ("automatic, accepted unchanged" if self._drawn_is_auto() else
+                                   "automatic, corrected by hand" if self._auto_used else
+                                   "drawn by hand")
         if self.method.get() == "classifier":
             c = self.session.get("clf")
             if c is None or not c.trained:

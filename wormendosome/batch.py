@@ -72,7 +72,8 @@ def read_thresholds(path: str) -> dict:
                 "classifier": ((lambda c: c if os.path.isabs(c) else os.path.join(base, c))(
                     row["classifier_file"].strip()) if (row.get("classifier_file") or "").strip()
                     else None),
-                "mask": (m if os.path.isabs(m) else os.path.join(base, m)) if m else None}
+                "mask": (m if os.path.isabs(m) else os.path.join(base, m)) if m else None,
+                "outline_how": (row.get("outline_how") or "").strip()}
     return out
 
 
@@ -113,6 +114,14 @@ def write_thresholds(outdir: str, used: list):
     os.replace(tmp, path)
 
 
+def _write_excluded(outdir: str, excluded: list):
+    """excluded.csv: images left out during the review, and why."""
+    with open(os.path.join(outdir, "excluded.csv"), "w", newline="") as fh:
+        wtr = csv.DictWriter(fh, fieldnames=["file", "condition", "reason", "quality_flags"])
+        wtr.writeheader()
+        wtr.writerows(excluded)
+
+
 def load_outline(path: str) -> np.ndarray:
     import tifffile
     return tifffile.imread(path) > 0
@@ -142,6 +151,7 @@ def run_batch(files: list, params: Params, outdir: str,
     conditions = conditions or {}
     thresholds = thresholds or {}
     rows, skipped, warns, outputs, per_obj, used, qc_paths = [], [], [], [], [], [], []
+    excluded = []
     stopped = False
     clf_saved, clf_loaded, clf_used = {}, {}, []
     seen = {}
@@ -185,6 +195,7 @@ def run_batch(files: list, params: Params, outdir: str,
     # Deconvolved 3-D stacks are written out as they are made and not kept in memory.
     prepared = []
     n_reused = 0
+    mvox_new = 0.0
     decon_dir = (os.path.join(outdir, DECON_DIR) if params.deconvolve and
                  (params.save_deconvolved_stack or params.reuse_deconvolutions) else None)
     names = [u.label for u in units]
@@ -208,6 +219,8 @@ def run_batch(files: list, params: Params, outdir: str,
             continue
         if preps and preps[0]["decon"].get("cached"):
             n_reused += 1
+        elif preps and params.deconvolve:
+            mvox_new += preps[0]["n_z"] * preps[0]["gfp"].size / 1e6
         done_units.append(unit)
         prepared.append((unit, preps))
     n_imgs = sum(len(p) for _, p in prepared)
@@ -220,7 +233,10 @@ def run_batch(files: list, params: Params, outdir: str,
         progress(n_units, n_units, f"{what} of {n_units} stack(s) in {took}; "
                                    f"{n_imgs} image(s) to outline")
     if on_phase:
-        on_phase("deconvolved", el)
+        try:
+            on_phase("deconvolved", el, {"mvox": mvox_new, "reused": n_reused})
+        except TypeError:
+            on_phase("deconvolved", el)
 
     # Phase 2: outlines (drawn, or re-used from an earlier run) and puncta.
     pos = -1
@@ -231,6 +247,7 @@ def run_batch(files: list, params: Params, outdir: str,
             punc_t = upper = mask = None
             use_clf, cut = None, None
             source = "auto"
+            outline_how = ""
             rec = thresholds.get(name) or thresholds.get(os.path.basename(name))
             if rec:
                 punc_t, upper = rec.get("puncta"), rec.get("upper")
@@ -252,6 +269,7 @@ def run_batch(files: list, params: Params, outdir: str,
                         _warn(f"{name}: could not read its drawn outline {rec['mask']}: {exc}")
                         mask = None
                 source = "earlier run"
+                outline_how = rec.get("outline_how") or "re-used from an earlier run"
             if mask is None and review is not None:
                 decision = review(prep, pos, n_imgs)
                 act = decision.get("action")
@@ -259,9 +277,15 @@ def run_batch(files: list, params: Params, outdir: str,
                     stopped = True
                     break
                 if act == "skip":
-                    skipped.append((name, "skipped during review"))
-                    _warn(f"SKIPPED {name}: skipped during review")
+                    why = decision.get("reason") or "skipped during review"
+                    skipped.append((name, f"excluded: {why}" if decision.get("reason") else why))
+                    excluded.append(dict(file=name, condition=(conditions_by_label or {}).get(
+                        unit.label, conditions.get(unit.source, "")), reason=why,
+                        quality_flags="; ".join(t for t, _ in prep.get("qc", []))))
+                    _write_excluded(outdir, excluded)
+                    _warn(f"EXCLUDED {name}: {why}")
                     continue
+                outline_how = decision.get("outline_how", "drawn by hand")
                 mask = decision.get("mask")
                 punc_t, upper = decision.get("puncta"), decision.get("upper")
                 use_clf, cut = None, None
@@ -290,7 +314,7 @@ def run_batch(files: list, params: Params, outdir: str,
             r = res["row"]
             stem = prep.get("stem") or safe_name(name.replace(".nd", ""))
             mp = save_outline(mask, outdir, stem, prep["acq"].pixel_size_nm)
-            used.append(dict(file=name, set=source, outline="drawn",
+            used.append(dict(file=name, set=source, outline="drawn", outline_how=outline_how,
                              outline_mask=os.path.relpath(mp, outdir),
                              roi_threshold="", puncta_threshold=r["puncta_threshold"],
                              puncta_threshold_upper=r["puncta_threshold_upper"],
@@ -302,11 +326,13 @@ def run_batch(files: list, params: Params, outdir: str,
             r["condition"] = (conditions_by_label or {}).get(unit.label,
                                                              conditions.get(unit.source, ""))
             r["image_stem"] = stem
+            r["outline_how"] = outline_how
             rows.append(r)
             write_thresholds(outdir, used)        # after every image: a stopped run resumes
             written = save_outputs(res, os.path.join(outdir, "images"), stem, params)
             outputs += written
-            qc_paths.append(next((w for w in written if w.endswith("_QC.png")), ""))
+            qc_paths.append((next((w for w in written if w.endswith("_QC.png")), ""),
+                             next((w for w in written if w.endswith("_outline.png")), "")))
             if per_object_csv:
                 po = res["per_object"]
                 for j in range(len(po["area_um2"])):
@@ -358,10 +384,19 @@ def run_batch(files: list, params: Params, outdir: str,
                 fh.write(f"  {rel}: {summ}\n")
     if on_phase:
         on_phase("done", 0.0)
+    methods = ""
+    try:
+        from .methods import methods_text
+        methods = methods_text(params, rows, psfs.describe(), excluded)
+        with open(os.path.join(outdir, "methods.txt"), "w", encoding="utf-8") as fh:
+            fh.write(methods + "\n")
+    except Exception as exc:
+        warns.append(f"could not write methods.txt: {exc}")
     report = ""
     try:
         from .report import write_report
-        report = write_report(outdir, rows, qc_paths, psfs.describe(), params, skipped, warns)
+        report = write_report(outdir, rows, qc_paths, psfs.describe(), params, skipped, warns,
+                              excluded=excluded, methods=methods)
     except Exception as exc:
         warns.append(f"could not write report.html: {exc}")
     return {"rows": rows, "skipped": skipped, "warnings": warns, "outputs": outputs,

@@ -27,6 +27,12 @@ table{border-collapse:collapse;background:#fff}td,th{border:1px solid #ddd;paddi
 .card img{width:100%;border-radius:4px}.card h3{font-size:14px;margin:0 0 6px}
 .kv{font-size:12.5px;color:#333}.kv span{display:inline-block;margin-right:12px}
 details{margin:6px 0}code{font-size:12px}
+.methods{background:#fff;border:1px solid #ddd;border-radius:8px;padding:12px 14px;max-width:980px}
+.methods p{margin:0 0 8px}button{font:13px -apple-system,Segoe UI,sans-serif;padding:4px 12px;
+  border-radius:6px;border:1px solid #bbb;background:#f4f4f4;cursor:pointer}
+.card.flagged{border-color:#e7a19d}
+.pair{display:grid;grid-template-columns:minmax(150px,34%) 1fr;gap:8px;align-items:center}
+.pair img.thumb{border:1px solid #ccc}
 """
 
 KEY = [("signal_mean_in", "signal mean in outline", "{:.3g}"),
@@ -48,6 +54,11 @@ def _fmt(v, f):
 
 def _flags(r) -> list:
     out = []
+    for t in [x.strip() for x in str(r.get("qc_flags") or "").split(";") if x.strip()]:
+        bad = {x.strip() for x in str(r.get("qc_bad") or "").split(";")}
+        out.append((t, "bad" if t in bad else "warn"))
+    if r.get("outline_how") and str(r.get("outline_how")).startswith("automatic"):
+        out.append((f"outline {r['outline_how']}", ""))
     if r.get("raw_saturated_px", 0) and r.get("raw_saturated_px", 0) > 0:
         out.append((f"{r['raw_saturated_px']} saturated px", "bad"))
     d = str(r.get("deconvolution", ""))
@@ -68,13 +79,26 @@ def _flags(r) -> list:
 
 
 def write_report(outdir: str, rows: list, qc_paths: list, psf_desc: str, params, skipped: list,
-                 warnings: list) -> str:
+                 warnings: list, excluded: "list | None" = None, methods: str = "") -> str:
     """Write ``report.html`` in ``outdir`` and return its path."""
     e = html.escape
     parts = [f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>{APP_NAME} report"
              f"</title><style>{CSS}</style></head><body>",
              f"<h1>{APP_NAME} report</h1><div class='meta'>version {__version__} · "
              f"{_dt.datetime.now().strftime('%Y-%m-%d %H:%M')} · {e(outdir)}</div>"]
+
+    n_bad = sum(1 for r in rows if (r.get("qc_n_bad") or 0) > 0)
+    if n_bad:
+        parts.append(f"<p><span class='flag bad'>{n_bad} image(s) with quality problems</span> "
+                     f"- see the red flags below; Stats can leave flagged images out.</p>")
+
+    # methods
+    if methods:
+        parts.append("<h2>Methods (draft)</h2><div class='methods'><p id='methods'>"
+                     f"{e(methods)}</p><button onclick=\"navigator.clipboard.writeText("
+                     "document.getElementById('methods').innerText);this.textContent='Copied'\">"
+                     "Copy</button> <span class='meta'>Check it and fill in the parts in "
+                     "[brackets]. Also in methods.txt.</span></div>")
 
     # settings
     parts.append("<h2>Settings</h2><table>")
@@ -118,6 +142,19 @@ def write_report(outdir: str, rows: list, qc_paths: list, psf_desc: str, params,
     parts.append("</table><p class='meta'>Statistics: open the results in the Stats "
                  "window.</p>")
 
+    # excluded during the review, with reasons
+    excluded = excluded or []
+    if excluded:
+        parts.append(f"<h2>Excluded ({len(excluded)})</h2><table><tr><th>image</th>"
+                     "<th>condition</th><th>reason</th><th>quality flags</th></tr>")
+        for x in excluded:
+            parts.append("<tr>" + "".join(f"<td style='text-align:left'>{e(str(x.get(k, '')))}</td>"
+                                          for k in ("file", "condition", "reason", "quality_flags"))
+                         + "</tr>")
+        parts.append("</table><p class='meta'>Also in excluded.csv.</p>")
+        ex_names = {x.get("file") for x in excluded}
+        skipped = [(f, why) for f, why in skipped if f not in ex_names]
+
     # warnings and skipped
     if skipped:
         parts.append(f"<h2>Skipped ({len(skipped)})</h2><ul>")
@@ -139,10 +176,20 @@ def write_report(outdir: str, rows: list, qc_paths: list, psf_desc: str, params,
             "<span class='flag ok'>no flags</span>"
         kv = "".join(f"<span>{e(lab)}: <b>{_fmt(r.get(key, float('nan')), f)}</b></span>"
                      for key, lab, f in KEY)
-        img = (f"<a href='{e(os.path.relpath(qc, outdir))}'><img loading='lazy' "
-               f"src='{e(os.path.relpath(qc, outdir))}'></a>" if qc and os.path.exists(qc)
-               else "<p class='meta'>(no QC picture: switch on QC images to include one)</p>")
-        parts.append(f"<div class='card'><h3>{e(str(r.get('file')))} "
+        qc, thumb = qc if isinstance(qc, (tuple, list)) else (qc, "")
+        rel = (lambda q: e(os.path.relpath(q, outdir)))
+        if thumb and os.path.exists(thumb):
+            img = (f"<div class='pair'><a href='{rel(thumb)}'><img class='thumb' loading='lazy' "
+                   f"src='{rel(thumb)}' title='outline (green) and puncta (magenta)'></a>"
+                   + (f"<a href='{rel(qc)}'><img loading='lazy' src='{rel(qc)}' "
+                      f"title='whole field: click to enlarge'></a>" if qc and os.path.exists(qc) else "")
+                   + "</div>")
+        elif qc and os.path.exists(qc):
+            img = f"<a href='{rel(qc)}'><img loading='lazy' src='{rel(qc)}'></a>"
+        else:
+            img = "<p class='meta'>(no QC picture: switch on QC images to include one)</p>"
+        cls = " flagged" if (r.get("qc_n_bad") or 0) > 0 else ""
+        parts.append(f"<div class='card{cls}'><h3>{e(str(r.get('file')))} "
                      f"<span class='meta'>{e(str(r.get('condition') or ''))}</span></h3>"
                      f"{img}<div>{fl}</div><div class='kv'>{kv}</div></div>")
     parts.append("</div></body></html>")

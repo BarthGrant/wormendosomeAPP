@@ -335,6 +335,14 @@ def prepare_unit(unit: Unit, params: Params, psfs: PSFProvider, on_warning=None,
     else:
         decon = np.maximum(data - bg, 0)
     raw_proj = np.maximum(data.max(axis=0) - bg, 0)
+    try:
+        from .checks import stack_qc
+        qc = stack_qc(data, raw, top, px, decon if params.deconvolve else None)
+    except Exception as exc:                  # a check must never stop the analysis
+        qc = [(f"quality check failed ({exc})", "warn")]
+    for t, sev in qc:
+        if sev == "bad":
+            warn(f"{label}: {t}")
 
     dapi_proj = None
     if dapi_name:
@@ -373,7 +381,7 @@ def prepare_unit(unit: Unit, params: Params, psfs: PSFProvider, on_warning=None,
                 "background": bg, "decon": info, "z": z, "n_z": data.shape[0],
                 "decon_stack": None, "decon_stack_file": stack_file if z in (None, 0) else "",
                 "stem": safe_name(stem + lab[len(label):]) if lab != label else stem,
-                "channel": sig_name, "dapi_channel": dapi_name or ""}
+                "channel": sig_name, "dapi_channel": dapi_name or "", "qc": qc}
         if dapi_proj is not None:
             prep["exclude_fn"] = (lambda roi, _d=dapi_proj: granule_mask(_d, roi, params, acq.pixel_size_nm))
         preps.append(prep)
@@ -508,6 +516,10 @@ def finish_image(prep: dict, params: Params, roi_threshold=None,
         "psf_fwhm_lateral_nm": float(fw.get("lateral_um", float("nan"))) * 1000.0,
         "psf_fwhm_axial_nm": float(fw.get("axial_um", float("nan"))) * 1000.0,
         "dapi_channel": prep.get("dapi_channel", ""),
+        "qc_flags": "; ".join(t for t, _ in prep.get("qc", [])),
+        "qc_bad": "; ".join(t for t, v in prep.get("qc", []) if v == "bad"),
+        "qc_n_bad": sum(1 for _, v in prep.get("qc", []) if v == "bad"),
+        "qc_n_warn": sum(1 for _, v in prep.get("qc", []) if v == "warn"),
     }
     if params.shape_factors:
         sf = shape_factors(seg, roi, acq.pixel_size_nm,
@@ -555,7 +567,51 @@ def save_outputs(result: dict, outdir: str, stem: str, params: Params) -> list:
         written.append(prep["decon_stack_file"])
     if params.save_qc:
         written.append(_qc_panel(result, outdir, stem, params))
+        try:
+            written.append(_outline_thumb(result, outdir, stem))
+        except Exception:
+            pass
     return written
+
+
+def _outline_thumb(result: dict, outdir: str, stem: str, margin_um: float = 3.0) -> str:
+    """A close-up of the outlined cell (outline green, puncta magenta) for the report."""
+    import matplotlib
+    matplotlib.use("Agg")
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    img, roi, lbl = result["gfp"], result["roi"], result["labels"]
+    px_um = result["acq"].pixel_size_nm / 1000.0
+    ys, xs = np.nonzero(roi)
+    if not ys.size:
+        ys, xs = np.array([0, img.shape[0] - 1]), np.array([0, img.shape[1] - 1])
+    m = int(margin_um / px_um)
+    y0, y1 = max(ys.min() - m, 0), min(ys.max() + m + 1, img.shape[0])
+    x0, x1 = max(xs.min() - m, 0), min(xs.max() + m + 1, img.shape[1])
+    h, w = y1 - y0, x1 - x0
+    side = max(h, w)                                      # square, so cards line up
+    cy, cx = (y0 + y1) // 2, (x0 + x1) // 2
+    y0, y1 = max(cy - side // 2, 0), min(cy - side // 2 + side, img.shape[0])
+    x0, x1 = max(cx - side // 2, 0), min(cx - side // 2 + side, img.shape[1])
+    crop = img[y0:y1, x0:x1]
+    inside = crop[roi[y0:y1, x0:x1]]
+    lo = float(np.percentile(crop, 1))
+    hi = float(np.percentile(inside if inside.size else crop, 99.8))
+    fig = Figure(figsize=(3.2, 3.2 * (y1 - y0) / max(x1 - x0, 1)), dpi=110)
+    FigureCanvasAgg(fig)
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.imshow(crop, cmap="gray", vmin=lo, vmax=hi if hi > lo else lo + 1, interpolation="nearest")
+    ax.contour(roi[y0:y1, x0:x1], [0.5], colors=["#3ddc84"], linewidths=1.2)
+    if lbl is not None and lbl[y0:y1, x0:x1].any():
+        ax.contour(lbl[y0:y1, x0:x1] > 0, [0.5], colors=["#ff4fd8"], linewidths=0.6)
+    bar = 5.0 if (x1 - x0) * px_um > 12 else 2.0
+    bx = (x1 - x0) * 0.06
+    ax.plot([bx, bx + bar / px_um], [(y1 - y0) * 0.93] * 2, color="white", lw=2.5)
+    ax.text(bx, (y1 - y0) * 0.89, f"{bar:g} µm", color="white", fontsize=8)
+    ax.set_axis_off()
+    p = os.path.join(outdir, f"{stem}_outline.png")
+    fig.savefig(p)
+    return p
 
 
 def _qc_panel(result: dict, outdir: str, stem: str, params: Params) -> str:

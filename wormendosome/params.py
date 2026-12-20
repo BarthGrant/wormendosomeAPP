@@ -73,6 +73,10 @@ class Params:
     puncta_smooth_px: float = 1.0
     background_radius_um: float = 0.0
     shape_factors: bool = True
+    # outline: start from an automatic outline of the cell body (checked and corrected
+    # by hand); structures thinner than auto_outline_width_um (neurites) are left out
+    auto_outline: bool = False
+    auto_outline_width_um: float = 1.6
     shape_stability: bool = False
     # outputs and re-use
     save_tifs: bool = True
