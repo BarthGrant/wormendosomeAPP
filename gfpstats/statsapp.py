@@ -568,13 +568,33 @@ class App:
         fw, fh = (int(v) for v in self.fig.get_size_inches() * self.fig.dpi)
         sc.configure(scrollregion=(0, 0, fw, fh))
 
+        # scroll by pixels (not tenths of the window), in proportion to the gesture
+        sc.configure(yscrollincrement=1)
+
         def wheel(e):
-            d = -1 if (getattr(e, "num", 0) == 4 or getattr(e, "delta", 0) > 0) else 1
-            sc.yview_scroll(d * (1 if abs(getattr(e, "delta", 1)) < 120 else 3), "units")
+            num, d = getattr(e, "num", 0), int(getattr(e, "delta", 0) or 0)
+            if num in (4, 5):
+                px = -60 if num == 4 else 60
+            elif abs(d) >= 120:                    # a mouse wheel notch (Windows, Tk 9)
+                px = -int(d / 120 * 60)
+            else:                                  # Tk 8.6 on a Mac: small trackpad deltas
+                px = -d * 4
+            if px:
+                sc.yview_scroll(px, "units")
+
+        def touchpad(e):                           # Tk 9 on a Mac: two-finger scroll
+            dy = int(e.delta) & 0xFFFF
+            dy = dy - 0x10000 if dy >= 0x8000 else dy
+            if dy:
+                sc.yview_scroll(-dy, "units")
         for wid in (sc, w):
             wid.bind("<MouseWheel>", wheel)
             wid.bind("<Button-4>", wheel)
             wid.bind("<Button-5>", wheel)
+            try:
+                wid.bind("<TouchpadScroll>", touchpad)
+            except Exception:
+                pass
         # text: one line per measure
         self.all_results = []
         conds = [self.ds.shown_name(c) for c in self.ds.conditions()]

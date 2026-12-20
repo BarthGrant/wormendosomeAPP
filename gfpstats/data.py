@@ -58,7 +58,7 @@ SUMMARY_METRICS = ["gfp_mean_in", "puncta_per_100um2", "puncta_intensity_median"
 # Columns that are identifiers or settings, never offered as measurements.
 NOT_METRICS = {"file", "path", "condition", "residual_flag", "acquisition_mismatch",
                "pixel_size_nm", "n_bands", "roi_threshold", "puncta_threshold",
-               "raw_max", "raw_saturated_px", "despiked_px",
+               "raw_max", "raw_saturated_px", "despiked_px", "qc_flags", "qc_bad", "qc_n_bad", "qc_n_warn", "outline_how",
                # settings recorded per image by IntestinalGFP 1.2-1.4, not measurements
                "threshold_mode", "outline_mode", "roi_threshold_auto",
                "puncta_threshold_auto", "puncta_k_sigma_effective",
@@ -91,10 +91,11 @@ class Animal:
     values: dict = field(default_factory=dict)
     residual_high: bool = False
     settings_mismatch: str = ""
+    qc_bad: str = ""                 # wormendosomeAPP quality flags marked 'bad'
 
     @property
     def flagged(self) -> bool:
-        return self.residual_high or bool(self.settings_mismatch)
+        return self.residual_high or bool(self.settings_mismatch) or bool(self.qc_bad)
 
 
 def _from_other_app(path: str) -> bool:
@@ -158,7 +159,9 @@ class Dataset:
                 self.animals.append(Animal(
                     file=row.get("file", ""), condition=cond, source=path, values=vals,
                     residual_high=(row.get("residual_flag", "").strip().upper() == "HIGH"),
-                    settings_mismatch=(row.get("acquisition_mismatch") or "").strip()))
+                    settings_mismatch=(row.get("acquisition_mismatch") or "").strip(),
+                    qc_bad=((row.get("qc_bad") or row.get("qc_flags") or "").strip()
+                            if (_num(row.get("qc_n_bad")) or 0) > 0 else "")))
                 if cond not in self.order:
                     self.order.append(cond)
         self.sources.append(path)
