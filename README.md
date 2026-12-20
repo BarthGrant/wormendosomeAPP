@@ -1,6 +1,6 @@
 # wormendosomeAPP
 
-Version 1.1.1
+Version 1.2.1
 
 Quantifies endosomes and other fluorescent puncta in *C. elegans* tissues (intestine,
 coelomocytes, hypodermis, ALM neurons, ...) from spinning-disk z-stacks acquired in
@@ -73,6 +73,18 @@ earlier run, since they are drawn by hand.
   paired into channels by name: `Worm1_w1GFP.stk` + `Worm1_w2DAPI.stk`.
 * **Folders** are searched for both.
 
+**The stack table** lists every image before anything runs: its condition, channels,
+slices, pixel size, z step and a check. Problems (no pixel size, no z step when
+deconvolving, a missing channel, an `.nd` whose stacks are not found) are shown in red
+at the top, and the summary line counts images per condition. An `.nd` looks for its
+stacks next to it, then in the folder above it; if they are somewhere else, use **Find
+missing stacks...** and point to that folder.
+
+**Conditions** (genotypes, treatments) come from each image's folder name, its file
+name (`WT_1`, `WT_2` -> `WT`), or none. Select rows and use **Set condition...** (or
+double-click a row) to type a condition. The condition is written to the
+`condition` column of `per_animal.csv` and used by Stats.
+
 Pixel size and z step are read from each file (STK UIC tags; MetaSeries plane
 metadata; `.nd` ZStepSize). If a file does not record them, enter them under
 *if not in the file* — nothing is assumed silently. Files from other programs
@@ -133,6 +145,10 @@ leak*: that share of the PSF is the widefield emission PSF). Spherical aberratio
 (fewer than 10 usable puncta or misfit above 0.4) the aberration-free PSF is used and
 the report says so.
 
+**Microscope**: choose a preset (Grant lab X-Light V2, 100x/1.46 oil, GFP or red
+filters; with a preset, the filters follow the analysed channel's name). The optics,
+iterations and noise are under **Advanced**; changing any of them shows "custom".
+
 **Defaults** are the Grant lab spinning disk: CrestOptics X-Light V2, single-pattern
 disk with 60 µm pinholes, 100×/1.46 oil objective, LDI 470 nm excitation with a Chroma
 519/26 emission filter for GFP (for the red channel use 555 nm and 595 nm), pinhole
@@ -150,12 +166,34 @@ test stack takes on each. Untick *use GPU if available* (or set WORMENDOSOME_GPU
 to force the CPU. The report records where each run was computed.
 
 **z-stacks**: after deconvolution the stack is reduced to a maximum or sum projection,
-or every slice is analysed. The deconvolved stack is saved (32-bit, calibrated) next
-to the results.
+or every slice is analysed. The deconvolved stack is saved (32-bit, calibrated) in
+`deconvolved/`.
+
+**Single slices, no deconvolution**: untick *Deconvolution on* to analyse the images as
+recorded (camera background subtracted). Single-plane images (e.g. one plane exported
+from MetaMorph) can be added like stacks; with *z-stacks: each slice* every slice of a
+stack is analysed on its own. Without deconvolution no z step is needed; enter the pixel
+size under *if not in the file* when the file does not record it.
 
 ## Outlines and puncta
 
-The review window opens for every image. Draw the tissue outline on the deconvolved
+**Results go in** a new dated folder for each run (e.g.
+`wormendosome_results_2026-12-20`) inside the folder you choose, unless you untick
+that; writing into a folder that already holds other files asks first. If an earlier
+results folder there covers some of the same stacks, the app offers to continue it.
+
+**Run analysis** first reads and deconvolves every stack, which can run unattended:
+the status line shows the time left, and when all are done the Mac shows a
+notification (Windows beeps) and the window comes to the front. Then the outlines are
+drawn. `thresholds.csv` is updated after every image, so if you stop (or the app is
+closed) part-way, the next run into the same folder re-uses the deconvolutions and the
+outlines already drawn and asks only for the rest. Settings are saved as you change
+them. Every deconvolved stack is saved in `deconvolved/` in the results folder as a 32-bit TIFF that opens in FIJI with its pixel size and z step, for figures; a `.json` beside each records the PSF, optics, iterations and noise used and the raw file it came from. A later run into the same results folder re-uses these stacks as long as the raw stack and the deconvolution settings are unchanged, so you can deconvolve one day and draw outlines the next. Stacks made with other settings are moved to `deconvolved/earlier_settings/` and re-used if you go back to those settings; `deconvolved/` itself always holds the stacks behind the latest run. Each takes about twice the space of the raw stack. The review window then opens for each image in turn. **0. View**: click the cell of
+interest to centre it and zoom in, adjust the zoom (+ / −, the mouse wheel, or the
+toolbar magnifier) and the puncta brightness, then **View set**. The zoom and brightness
+are kept for the following images: there one click on the cell centres it and the pen
+switches to drawing (choose pen *Centre* to re-centre, or change the zoom at any time).
+Draw the tissue outline on the deconvolved
 image (*Draw*, then *Add* / *Erase*); the left panel shows the DAPI channel with the
 excluded granules, or the image before deconvolution. Then choose the puncta:
 **Thresholds** (lower: median + k·SD of the outline, upper optional) or a
@@ -169,13 +207,22 @@ in `thresholds.csv`; **Re-use outlines...** applies them again to a later run.
 |------|----------|
 | `per_animal.csv` | one row per image: signal mean/integrated/95th percentile in the outline, outline area, granule fraction, puncta count, density, area, intensity, punctate fraction, shape factors, and the deconvolution used (PSF source, spherical aberration, PSF FWHM, iterations) |
 | `per_object.csv` | one row per punctum, with its position (x_um, y_um) |
-| `images/*_deconvolved_projection.tif`, `*_deconvolved_stack.tif` | 32-bit, calibrated |
+| `deconvolved/*_deconvolved.tif` (+ `.json`) | deconvolved z-stacks, 32-bit, calibrated, for figures |
+| `images/*_deconvolved_projection.tif` | 32-bit, calibrated |
 | `images/*_QC.png` | before / after deconvolution with outline and puncta, DAPI granules, PSF (x-z) |
 | `thresholds.csv`, `rois/` | outlines and thresholds, for re-use |
 | `report.html` | settings, per-condition summary, every image's QC picture |
 | `run_settings.txt` | every parameter, the PSF, each image's files |
 
 **Open in Stats** compares conditions (rank or t tests, figures).
+
+**Make figure panels...** turns the deconvolved stacks of a results folder into figure
+panels: maximum or sum projection or one slice, in a chosen colour, with **the same
+display range for every panel** (automatic from all images pooled, or set by hand), a
+scale bar, and optionally cropped to each drawn outline. It writes one RGB TIFF per
+image, a contact sheet (PDF and PNG) grouped by condition, and `panels_settings.txt`
+with the display range, projection and scale bar for the figure legend, into
+`figure_panels/`.
 
 ## Reading the numbers
 

@@ -20,10 +20,8 @@ if getattr(sys, "frozen", False):
 else:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import numpy as np
-
 from wormendosome import __version__, APP_NAME
-from wormendosome.pipeline import Params
+from wormendosome.params import Params
 
 TITLE = f"{APP_NAME} {__version__}"
 SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".wormendosome_settings.json")
@@ -50,6 +48,7 @@ def save_settings(d: dict):
 
 def run_selftest() -> int:
     import importlib
+    import numpy as np
     import tempfile
     failures = []
     log_path = os.environ.get("WORMENDOSOME_LOG")
@@ -74,7 +73,7 @@ def run_selftest() -> int:
             "wormendosome.review", "wormendosome.classifier", "wormendosome.report",
             "wormendosome.presets", "gfpstats", "gfpstats.data", "gfpstats.stats",
             "gfpstats.plot", "gfpstats.statsapp", "sklearn", "sklearn.ensemble", "joblib",
-            "wormendosome.accel"]
+            "wormendosome.accel", "wormendosome.params", "wormendosome.figures"]
     ok = 0
     for m in mods:
         try:
@@ -218,6 +217,16 @@ def run_selftest() -> int:
         D.save_psf(rec, os.path.join(td, "psf.tif"))
         if not np.allclose(D.load_psf(os.path.join(td, "psf.tif")).psf, est["psf"] / est["psf"].sum()):
             failures.append("PSF file did not round-trip")
+        # figure panels from a saved deconvolved stack
+        from wormendosome.pipeline import save_deconvolution
+        from wormendosome.figures import make_panels
+        fd = os.path.join(td, "figs")
+        save_deconvolution(os.path.join(fd, "deconvolved"), "W1", "k", prep["gfp"][None].repeat(3, 0),
+                           {"source": "self-test"}, p, 0.11, 0.25, "W1.tif")
+        fr = make_panels(fd, "max", colour="green", scale_bar_um=5)
+        if fr["n"] != 1 or not os.path.exists(os.path.join(fr["folder"], "contact_sheet.pdf")):
+            failures.append("figure panels were not written")
+        print(f"  figure panels         {fr['n']} panel + contact sheet")
     except Exception as exc:
         failures.append(f"{exc}\n{traceback.format_exc()}")
     if failures:
@@ -235,6 +244,7 @@ def make_session_psf(path: str, params: Params, kind: str = "blind", channel: st
                      bead_nm: float = 100.0, on_progress=None) -> dict:
     """Estimate a PSF from one stack: 'blind' (its own puncta) or 'beads'.
     Returns {'record': PSFRecord, 'summary': str}."""
+    import numpy as np
     from wormendosome import deconv as D
     from wormendosome.metamorph import find_units, pick_channel
     units = find_units([path])
@@ -347,14 +357,24 @@ class App:
     def __init__(self, root):
         import tkinter as tk
         from tkinter import ttk
+        from wormendosome.params import MICROSCOPES, microscope_for
         self.root, self.tk, self.ttk = root, tk, ttk
         root.title(TITLE)
         self.settings = load_settings()
-        self.files, self.units = [], []
+        self.files, self.units, self.unit_errors = [], [], []
+        self.search_dirs = []
+        self.cond_override = {}               # unit label -> condition typed by the user
         self.classifier, self.classifier_path = None, ""
         self.recorded_path = ""
         self._clf_session = {}
-        self.last_out, self.last_report = "", ""
+        lo = self.settings.get("last_results", "")
+        self.last_out = lo if lo and os.path.exists(os.path.join(lo, "per_animal.csv")) else ""
+        self.last_report = (os.path.join(self.last_out, "report.html")
+                            if self.last_out and os.path.exists(os.path.join(self.last_out, "report.html"))
+                            else "")
+        self._loading = True                  # no auto-save while the window is built
+        self._save_job = None
+        self._cur_unit = 0
         d = Params().to_dict()
         d.update({k: v for k, v in self.settings.get("params", {}).items() if k in d})
         self.vars = {}
@@ -362,64 +382,84 @@ class App:
         frm = ttk.Frame(root, padding=10)
         frm.pack(fill="both", expand=True)
         frm.columnconfigure(1, weight=1)
+        bold = ("", 11, "bold")
 
-        # files
+        # ---- stacks: one row per image, checked before anything runs ----
         r = 0
-        ttk.Label(frm, text="Stacks", font=("", 11, "bold")).grid(row=r, column=0, sticky="nw", **pad)
+        ttk.Label(frm, text="Stacks", font=bold).grid(row=r, column=0, sticky="nw", **pad)
         fl = ttk.Frame(frm)
         fl.grid(row=r, column=1, columnspan=2, sticky="nsew", **pad)
         fl.columnconfigure(0, weight=1)
-        self.listbox = tk.Listbox(fl, height=7, selectmode="extended", width=100)
-        self.listbox.grid(row=0, column=0, sticky="ew")
+        cols = [("cond", "Condition", 150), ("image", "Image", 230), ("chan", "Channels", 190),
+                ("nz", "Slices", 50), ("px", "Pixel µm", 70), ("dz", "z step µm", 70),
+                ("status", "Check", 330)]
+        self.table = ttk.Treeview(fl, columns=[c for c, _, _ in cols], show="headings",
+                                  height=8, selectmode="extended")
+        for c, lab, w in cols:
+            self.table.heading(c, text=lab)
+            self.table.column(c, width=w, stretch=(c in ("image", "status")),
+                              anchor="center" if c in ("nz", "px", "dz") else "w")
+        self.table.tag_configure("bad", foreground="#b00020")
+        self.table.tag_configure("note", foreground="#8a5a00")
+        sb = ttk.Scrollbar(fl, orient="vertical", command=self.table.yview)
+        self.table.configure(yscrollcommand=sb.set)
+        self.table.grid(row=0, column=0, sticky="ew")
+        sb.grid(row=0, column=1, sticky="ns")
+        self.table.bind("<Double-1>", lambda e: self.set_condition())
         bb = ttk.Frame(fl)
         bb.grid(row=1, column=0, sticky="w", pady=(4, 0))
         ttk.Button(bb, text="Add files...", command=self.add_files).pack(side="left")
         ttk.Button(bb, text="Add folder...", command=self.add_folder).pack(side="left", padx=4)
         ttk.Button(bb, text="Remove", command=self.remove_files).pack(side="left", padx=4)
         ttk.Button(bb, text="Clear", command=self.clear_files).pack(side="left")
-        ttk.Label(bb, text="  conditions from").pack(side="left")
+        ttk.Label(bb, text="   conditions from").pack(side="left")
         self.cond_var = tk.StringVar(value=self.settings.get("conditions", "folder"))
-        ttk.Combobox(bb, textvariable=self.cond_var, state="readonly", width=10,
-                     values=["folder", "prefix", "none"]).pack(side="left", padx=4)
+        cb = ttk.Combobox(bb, textvariable=self.cond_var, state="readonly", width=8,
+                          values=["folder", "prefix", "none"])
+        cb.pack(side="left", padx=4)
+        cb.bind("<<ComboboxSelected>>", lambda e: self._fill_table())
+        ttk.Button(bb, text="Set condition...", command=self.set_condition).pack(side="left", padx=4)
+        ttk.Button(bb, text="Find missing stacks...", command=self.find_missing).pack(side="left", padx=4)
+        self.summary_lbl = ttk.Label(fl, text="", foreground="#555")
+        self.summary_lbl.grid(row=2, column=0, sticky="w", pady=(2, 0))
 
-        # channels and calibration
+        # ---- channels and calibration ----
         r += 1
         ch = ttk.Frame(frm)
         ch.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
-        ttk.Label(ch, text="Channels", font=("", 11, "bold")).pack(side="left")
+        ttk.Label(ch, text="Channels", font=bold).pack(side="left")
         ttk.Label(ch, text="  analyse").pack(side="left")
         self.sig_var = tk.StringVar(value=d["signal_channel"])
-        self.sig_combo = ttk.Combobox(ch, textvariable=self.sig_var, width=12)
+        self.sig_combo = ttk.Combobox(ch, textvariable=self.sig_var, width=14)
         self.sig_combo.pack(side="left", padx=4)
         ttk.Label(ch, text="  DAPI (gut granules, optional)").pack(side="left")
         self.dapi_var = tk.StringVar(value=d["dapi_channel"] or "(none)")
-        self.dapi_combo = ttk.Combobox(ch, textvariable=self.dapi_var, width=12)
+        self.dapi_combo = ttk.Combobox(ch, textvariable=self.dapi_var, width=14)
         self.dapi_combo.pack(side="left", padx=4)
         ttk.Label(ch, text="   if not in the file:  pixel µm").pack(side="left")
         self._entry(ch, "pixel_size_um", d, 6)
         ttk.Label(ch, text="z step µm").pack(side="left")
         self._entry(ch, "z_step_um", d, 6)
 
-        # optics
+        # ---- microscope and deconvolution (details under Advanced) ----
         r += 1
-        op = ttk.Frame(frm)
-        op.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
-        ttk.Label(op, text="Optics", font=("", 11, "bold")).pack(side="left")
-        for k, lab, w in (("na", "  NA", 5), ("n_immersion", "immersion n", 6),
-                          ("em_nm", "emission nm", 5), ("ex_nm", "excitation nm", 5),
-                          ("pinhole_um", "pinhole µm", 5), ("magnification", "magnification", 5),
-                          ("crosstalk", "pinhole leak", 4)):
-            ttk.Label(op, text=lab).pack(side="left")
-            self._entry(op, k, d, w)
-        self.mod_var = tk.StringVar(value=d["modality"])
-        ttk.Combobox(op, textvariable=self.mod_var, state="readonly", width=13,
-                     values=["spinning_disk", "widefield"]).pack(side="left", padx=4)
+        mc = ttk.Frame(frm)
+        mc.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
+        ttk.Label(mc, text="Microscope", font=bold).pack(side="left")
+        self.CUSTOM = "custom (see Advanced)"
+        self.micro_var = tk.StringVar()
+        self.micro_combo = ttk.Combobox(mc, textvariable=self.micro_var, state="readonly", width=52,
+                                        values=list(MICROSCOPES) + [self.CUSTOM])
+        self.micro_combo.pack(side="left", padx=6)
+        self.micro_combo.bind("<<ComboboxSelected>>", lambda e: self._microscope_chosen())
+        self.adv_open = tk.BooleanVar(value=bool(self.settings.get("advanced_open", False)))
+        self.adv_btn = ttk.Button(mc, text="", command=self._toggle_advanced)
+        self.adv_btn.pack(side="left", padx=8)
 
-        # deconvolution
         r += 1
         dc = ttk.Frame(frm)
         dc.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
-        ttk.Label(dc, text="Deconvolution", font=("", 11, "bold")).pack(side="left")
+        ttk.Label(dc, text="Deconvolution", font=bold).pack(side="left")
         self.decon_var = tk.BooleanVar(value=d["deconvolve"])
         ttk.Checkbutton(dc, text="on", variable=self.decon_var).pack(side="left", padx=4)
         ttk.Label(dc, text=" PSF").pack(side="left")
@@ -435,25 +475,48 @@ class App:
         self.psf_file = d["psf_file"] if d["psf_file"] and os.path.exists(d["psf_file"]) else ""
         ttk.Button(dc, text="Choose PSF file...", command=self.choose_psf).pack(side="left", padx=2)
         ttk.Button(dc, text="Make session PSF...", command=self.make_psf).pack(side="left", padx=2)
-        ttk.Label(dc, text="  iterations").pack(side="left")
-        self._entry(dc, "decon_iterations", d, 4)
-        ttk.Label(dc, text="noise").pack(side="left")
-        self.noise_var = tk.StringVar(value=d["noise"])
-        ttk.Combobox(dc, textvariable=self.noise_var, state="readonly", width=7,
-                     values=["none", "low", "medium", "high"]).pack(side="left", padx=4)
         self.gpu_var = tk.BooleanVar(value=d.get("gpu", "auto") != "cpu")
-        ttk.Checkbutton(dc, text="use GPU if available", variable=self.gpu_var).pack(side="left", padx=4)
+        ttk.Checkbutton(dc, text="use GPU if available", variable=self.gpu_var).pack(side="left", padx=8)
         r += 1
         self.psf_lbl = ttk.Label(frm, text="", foreground="#555")
         self.psf_lbl.grid(row=r, column=1, columnspan=2, sticky="w", padx=6)
         self._update_psf_label()
-        self.psf_combo.bind("<<ComboboxSelected>>", lambda e: self._update_psf_label())
+        self.psf_combo.bind("<<ComboboxSelected>>", lambda e: (self._update_psf_label(),
+                                                                self._schedule_save()))
 
-        # analysis
+        # ---- advanced: optics and deconvolution details ----
+        r += 1
+        self.adv = ttk.LabelFrame(frm, text="Advanced", padding=6)
+        self.adv_row = r
+        op = ttk.Frame(self.adv)
+        op.pack(anchor="w")
+        ttk.Label(op, text="Optics").pack(side="left")
+        for k, lab, w in (("na", "  NA", 5), ("n_immersion", "immersion n", 6),
+                          ("ex_nm", "excitation nm", 5), ("em_nm", "emission nm", 5),
+                          ("pinhole_um", "pinhole µm", 5), ("magnification", "magnification", 5),
+                          ("crosstalk", "pinhole leak", 4)):
+            ttk.Label(op, text=lab).pack(side="left")
+            self._entry(op, k, d, w)
+        self.mod_var = tk.StringVar(value=d["modality"])
+        ttk.Combobox(op, textvariable=self.mod_var, state="readonly", width=13,
+                     values=["spinning_disk", "widefield"]).pack(side="left", padx=4)
+        dd = ttk.Frame(self.adv)
+        dd.pack(anchor="w", pady=(4, 0))
+        ttk.Label(dd, text="Deconvolution  iterations").pack(side="left")
+        self._entry(dd, "decon_iterations", d, 4)
+        ttk.Label(dd, text="noise").pack(side="left")
+        self.noise_var = tk.StringVar(value=d["noise"])
+        ttk.Combobox(dd, textvariable=self.noise_var, state="readonly", width=7,
+                     values=["none", "low", "medium", "high"]).pack(side="left", padx=4)
+        self.reuse_var = tk.BooleanVar(value=d.get("reuse_deconvolutions", True))
+        ttk.Checkbutton(dd, text="re-use saved deconvolutions when nothing changed",
+                        variable=self.reuse_var).pack(side="left", padx=8)
+
+        # ---- puncta ----
         r += 1
         an = ttk.Frame(frm)
         an.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
-        ttk.Label(an, text="Puncta", font=("", 11, "bold")).pack(side="left")
+        ttk.Label(an, text="Puncta", font=bold).pack(side="left")
         ttk.Label(an, text="  z-stacks").pack(side="left")
         self.Z_CHOICES = [("max", "maximum projection"), ("sum", "sum projection"),
                           ("each", "each slice")]
@@ -475,18 +538,24 @@ class App:
         ex = ttk.Frame(frm)
         ex.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
         ttk.Button(ex, text="Re-use outlines...", command=self.choose_recorded).pack(side="left")
-        self.rec_lbl = ttk.Label(ex, text="outlines are drawn for each image", foreground="#555")
+        self.rec_lbl = ttk.Label(ex, text="outlines are drawn for each image (a run that was "
+                                          "stopped continues where it left off)", foreground="#555")
         self.rec_lbl.pack(side="left", padx=6)
         ttk.Button(ex, text="Load classifier...", command=self.load_classifier).pack(side="left", padx=(16, 2))
         self.clf_lbl = ttk.Label(ex, text="(or train one in the review window)", foreground="#555")
         self.clf_lbl.pack(side="left", padx=4)
 
-        # output
+        # ---- results ----
         r += 1
-        ttk.Label(frm, text="Results folder", font=("", 11, "bold")).grid(row=r, column=0, sticky="w", **pad)
+        ttk.Label(frm, text="Results go in", font=bold).grid(row=r, column=0, sticky="w", **pad)
         self.out_var = tk.StringVar(value=self.settings.get("outdir", ""))
         ttk.Entry(frm, textvariable=self.out_var).grid(row=r, column=1, sticky="ew", **pad)
         ttk.Button(frm, text="Choose...", command=self.choose_out).grid(row=r, column=2, **pad)
+        r += 1
+        self.newdir_var = tk.BooleanVar(value=self.settings.get("new_folder", True))
+        ttk.Checkbutton(frm, text="a new dated folder for each run, e.g. "
+                                  "wormendosome_results_2026-12-20 (recommended)",
+                        variable=self.newdir_var).grid(row=r, column=1, sticky="w", padx=6)
 
         r += 1
         bar = ttk.Frame(frm)
@@ -495,24 +564,139 @@ class App:
         self.run_btn.pack(side="left")
         ttk.Button(bar, text="Save settings...", command=self.save_preset).pack(side="left", padx=(10, 2))
         ttk.Button(bar, text="Load settings...", command=self.load_preset).pack(side="left", padx=2)
-        self.report_btn = ttk.Button(bar, text="Open report", command=self.open_report, state="disabled")
+        self.report_btn = ttk.Button(bar, text="Open report", command=self.open_report,
+                                     state="normal" if self.last_report else "disabled")
         self.report_btn.pack(side="left", padx=(16, 2))
         ttk.Button(bar, text="Open in Stats", command=self.open_stats).pack(side="left", padx=2)
-        self.prog = ttk.Progressbar(bar, mode="determinate", length=260)
+        ttk.Button(bar, text="Make figure panels...", command=self.figure_panels).pack(side="left", padx=2)
+        self.prog = ttk.Progressbar(bar, mode="determinate", length=220)
         self.prog.pack(side="right")
+        self.status_lbl = ttk.Label(bar, text="", foreground="#555")
+        self.status_lbl.pack(side="right", padx=8)
         r += 1
-        self.log = tk.Text(frm, height=12, width=110, wrap="word")
+        self.log = tk.Text(frm, height=10, width=110, wrap="word")
         self.log.grid(row=r, column=0, columnspan=3, sticky="nsew", **pad)
         frm.rowconfigure(r, weight=1)
+
+        # microscope preset shown for the current optics
+        self._micro_busy = False
+        self.micro_var.set(microscope_for(self._optics_values()) or self.CUSTOM)
+        self._show_advanced(self.adv_open.get() or self.micro_var.get() == self.CUSTOM)
+        # keep settings, the table's checks and the preset in step with every change
+        for k, v in self.vars.items():
+            v.trace_add("write", lambda *a, k=k: self._var_changed(k))
+        for v in (self.sig_var, self.dapi_var, self.mod_var, self.decon_var, self.noise_var,
+                  self.gpu_var, self.reuse_var, self.z_var, self.shape_var, self.out_var,
+                  self.newdir_var, self.cond_var):
+            v.trace_add("write", lambda *a: self._var_changed(""))
+        self.sig_var.trace_add("write", lambda *a: self._channel_changed())
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._loading = False
         self.say(f"{TITLE}. Add MetaMorph stacks (.nd files, .stk or .tif stacks, or "
-                 f"folders), check the channels and optics, choose a PSF, then Run. You "
-                 f"draw the outline of the tissue on each image.")
+                 f"folders), check the table, then Run. All stacks are deconvolved first; "
+                 f"then you draw the outline of the tissue on each image.")
 
     # ---------------- helpers ---------------- #
     def _entry(self, parent, key, d, width):
         v = self.tk.StringVar(value=str(d[key]))
         self.vars[key] = v
         self.ttk.Entry(parent, textvariable=v, width=width).pack(side="left", padx=(2, 8))
+
+    def _optics_values(self) -> dict:
+        from wormendosome.params import OPTICS_FIELDS
+        out = {k: self.vars[k].get() for k in OPTICS_FIELDS if k in self.vars}
+        out["modality"] = self.mod_var.get()
+        return out
+
+    def _microscope_chosen(self):
+        from wormendosome.params import MICROSCOPES
+        name = self.micro_var.get()
+        if name in MICROSCOPES:
+            self._micro_busy = True
+            for k, v in MICROSCOPES[name].items():
+                if k == "modality":
+                    self.mod_var.set(v)
+                elif k in self.vars:
+                    self.vars[k].set(f"{v:g}" if isinstance(v, float) else str(v))
+            self._micro_busy = False
+            self.say(f"microscope: {name}")
+        else:
+            self._show_advanced(True)
+        self._schedule_save()
+
+    def _channel_changed(self):
+        """With a Grant lab preset, follow the analysed channel: GFP or red filters."""
+        from wormendosome.params import MICROSCOPES
+        cur = self.micro_var.get()
+        if self._loading or cur not in MICROSCOPES:
+            return
+        ch = self.sig_var.get().lower()
+        want = None
+        if any(t in ch for t in ("red", "rfp", "mcherry", "scarlet", "555", "561")):
+            want = next((n for n in MICROSCOPES if "red" in n), None)
+        elif any(t in ch for t in ("gfp", "488", "470", "green")):
+            want = next((n for n in MICROSCOPES if "GFP" in n), None)
+        if want and want != cur:
+            self.micro_var.set(want)
+            self._microscope_chosen()
+
+    def _var_changed(self, key):
+        if self._loading:
+            return
+        from wormendosome.params import OPTICS_FIELDS, microscope_for
+        if key in OPTICS_FIELDS and not self._micro_busy:
+            self.micro_var.set(microscope_for(self._optics_values()) or self.CUSTOM)
+        if key in ("pixel_size_um", "z_step_um", "") and self.units is not None:
+            self._fill_table()
+        self._schedule_save()
+
+    def _toggle_advanced(self):
+        self._show_advanced(not self.adv_open.get())
+        self._schedule_save()
+
+    def _show_advanced(self, show: bool):
+        self.adv_open.set(bool(show))
+        if show:
+            self.adv.grid(row=self.adv_row, column=0, columnspan=3, sticky="ew", padx=6, pady=3)
+            self.adv_btn.config(text="Advanced ▾ (optics, iterations)")
+        else:
+            self.adv.grid_remove()
+            self.adv_btn.config(text="Advanced ▸ (optics, iterations)")
+
+    def _schedule_save(self):
+        """Settings are kept as they are changed (not only when a run starts)."""
+        if self._loading:
+            return
+        if self._save_job:
+            try:
+                self.root.after_cancel(self._save_job)
+            except Exception:
+                pass
+        self._save_job = self.root.after(600, self._save_now)
+
+    def _save_now(self):
+        self._save_job = None
+        try:
+            p = self.params().to_dict()
+        except ValueError:
+            p = None                         # a half-typed number: keep the last good ones
+        if p is not None:
+            self.settings["params"] = p
+        self.settings.update(outdir=self.out_var.get().strip(), conditions=self.cond_var.get(),
+                             new_folder=bool(self.newdir_var.get()),
+                             advanced_open=bool(self.adv_open.get()))
+        save_settings(self.settings)
+
+    def _on_close(self):
+        self._save_now()
+        self.root.destroy()
+
+
+    def _status(self, text):
+        try:
+            self.root.after(0, lambda: self.status_lbl.config(text=text))
+        except Exception:
+            pass
 
     def say(self, msg):
         def put():
@@ -561,38 +745,152 @@ class App:
                  modality=self.mod_var.get(), deconvolve=self.decon_var.get(),
                  psf_mode=self._psf_key(), psf_file=self.psf_file, noise=self.noise_var.get(),
                  gpu="auto" if self.gpu_var.get() else "cpu",
+                 reuse_deconvolutions=bool(self.reuse_var.get()),
                  z_projection=self._z_key(), shape_factors=self.shape_var.get(),
                  thresholds_file=self.recorded_path, classifier_file=self.classifier_path)
         return Params(**d)
 
-    # ---------------- files ---------------- #
+    # ---------------- files and the stack table ---------------- #
     def _refresh_units(self):
         from wormendosome.metamorph import collect_inputs, find_units
+        self.unit_errors = []
         try:
-            self.units = find_units(collect_inputs(self.files)) if self.files else []
+            self.units = (find_units(collect_inputs(self.files), self.search_dirs,
+                                     errors=self.unit_errors) if self.files else [])
         except Exception as exc:
             self.units = []
             self.say(f"could not read the chosen files: {exc}")
-        self.listbox.delete(0, "end")
         names = []
         for u in self.units:
-            st = next(iter(u.channels.values()))
-            cal = (f"{st.pixel_size_um:g} µm px" if st.pixel_size_um else "pixel size not in file")
-            z = (f", {st.n_z} slices" + (f" at {st.z_step_um:.3g} µm" if st.z_step_um else ", z step not in file"))
-            self.listbox.insert("end", f"{u.label}  —  {', '.join(u.channels)}  ({cal}{z})")
             for n in u.channels:
                 if n not in names:
                     names.append(n)
         self.sig_combo.config(values=names)
         self.dapi_combo.config(values=["(none)"] + names)
-        if names and not self.sig_var.get():
-            non_dapi = [n for n in names if "dapi" not in n.lower() and "405" not in n]
-            self.sig_var.set(non_dapi[0] if non_dapi else names[0])
+        if names and self.sig_var.get() not in names:
+            from wormendosome.metamorph import pick_channel
+            if not pick_channel(names, self.sig_var.get()):
+                non_dapi = [n for n in names if "dapi" not in n.lower() and "405" not in n]
+                self.sig_var.set(non_dapi[0] if non_dapi else names[0])
         if names and self.dapi_var.get() in ("(none)", ""):
             dap = [n for n in names if "dapi" in n.lower()]
             if dap:
                 self.dapi_var.set(dap[0])
-        self.say(f"{len(self.units)} image(s) in {len(self.files)} chosen file(s)/folder(s)")
+        self._fill_table()
+        msg = f"{len(self.units)} image(s) in {len(self.files)} chosen file(s)/folder(s)"
+        if self.unit_errors:
+            msg += (f"; {len(self.unit_errors)} .nd file(s) without their stacks - see the "
+                    f"table, or use 'Find missing stacks...'")
+        self.say(msg)
+
+    def _conditions(self) -> dict:
+        """unit label -> condition: from the folder or file name, or as typed."""
+        from wormendosome.batch import group_by_folder, group_by_prefix
+        mode = self.cond_var.get()
+        srcs = [u.source for u in self.units]
+        base = (group_by_folder(srcs) if mode == "folder" else
+                group_by_prefix(srcs) if mode == "prefix" else {})
+        return {u.label: self.cond_override.get(u.label, base.get(u.source, ""))
+                for u in self.units}
+
+    def _unit_check(self, u, px_fallback, dz_fallback, decon, sig):
+        from wormendosome.metamorph import pick_channel
+        problems, notes = [], []
+        names = list(u.channels)
+        ch = (sig if sig in u.channels else pick_channel(names, sig)) if sig else names[0]
+        if sig and not ch:
+            problems.append(f"no '{sig}' channel")
+        st = u.channels.get(ch) if ch else next(iter(u.channels.values()))
+        if st is not None:
+            if not st.pixel_size_um and not px_fallback:
+                problems.append("pixel size not in file: enter 'pixel µm'")
+            if decon and st.n_z > 1 and not st.z_step_um and not dz_fallback:
+                problems.append("z step not in file: enter 'z step µm'")
+            if decon and st.n_z == 1:
+                notes.append("single plane: 2-D deconvolution")
+            nd_dir = os.path.dirname(os.path.abspath(u.source))
+            elsewhere = {os.path.dirname(os.path.abspath(s.path)) for s in u.channels.values()}
+            if u.source.lower().endswith(".nd") and elsewhere != {nd_dir}:
+                notes.append("stacks found in " + ", ".join(os.path.basename(e) or e for e in elsewhere))
+        return st, problems, notes
+
+    def _fill_table(self):
+        if not hasattr(self, "table"):
+            return
+        def num(k):
+            try:
+                return float(self.vars[k].get())
+            except ValueError:
+                return 0.0
+        px_fb, dz_fb = num("pixel_size_um"), num("z_step_um")
+        decon, sig = bool(self.decon_var.get()), self.sig_var.get().strip()
+        conds = self._conditions()
+        self.table.delete(*self.table.get_children())
+        self._rows = {}
+        n_bad = 0
+        pending = []                           # problems first, so they are seen
+        for path, exc in self.unit_errors:
+            pending.append((0, ("", os.path.basename(path), "", "", "", "",
+                                f"stacks not found: {exc}"), ("bad",), ("error", path)))
+        for u in self.units:
+            st, problems, notes = self._unit_check(u, px_fb, dz_fb, decon, sig)
+            px = (f"{st.pixel_size_um:.4g}" if st is not None and st.pixel_size_um else
+                  (f"{px_fb:g}*" if px_fb else "?"))
+            dz = (f"{st.z_step_um:.3g}" if st is not None and st.z_step_um else
+                  ("-" if st is not None and st.n_z == 1 else (f"{dz_fb:g}*" if dz_fb else "?")))
+            status = "; ".join(problems) if problems else ("ok" + ("; " + "; ".join(notes) if notes else ""))
+            tag = "bad" if problems else ("note" if notes else "")
+            pending.append((0 if problems else 1,
+                            (conds.get(u.label, ""), u.label, ", ".join(u.channels),
+                             st.n_z if st is not None else "", px, dz, status),
+                            (tag,) if tag else (), ("unit", u)))
+        for _, vals, tags, ref in sorted(pending, key=lambda t: t[0]):
+            iid = self.table.insert("", "end", values=vals, tags=tags)
+            self._rows[iid] = ref
+            n_bad += "bad" in tags
+        groups = {}
+        for c in conds.values():
+            groups[c or "(none)"] = groups.get(c or "(none)", 0) + 1
+        txt = f"{len(self.units)} image(s)"
+        if groups:
+            txt += f"  ·  {len(groups)} condition(s): " + ", ".join(f"{c} ({n})" for c, n in groups.items())
+        if n_bad:
+            txt += f"  ·  {n_bad} with problems (red) - they would be skipped"
+        if any(str(v).endswith("*") for iid in self.table.get_children()
+               for v in self.table.item(iid, "values")[4:6]):
+            txt += "  ·  * = from the 'if not in the file' setting"
+        self.summary_lbl.config(text=txt)
+        self._n_bad = n_bad
+
+    def set_condition(self):
+        from tkinter import simpledialog
+        sel = [self._rows[i][1] for i in self.table.selection() if self._rows.get(i, ("",))[0] == "unit"]
+        if not sel:
+            self.say("select one or more images in the table first (click, shift-click), then "
+                     "'Set condition...' (or double-click a row)")
+            return
+        cur = self._conditions().get(sel[0].label, "")
+        name = simpledialog.askstring("Condition", f"Condition (genotype, treatment) for the "
+                                      f"{len(sel)} selected image(s):", initialvalue=cur,
+                                      parent=self.root)
+        if name is None:
+            return
+        for u in sel:
+            self.cond_override[u.label] = name.strip()
+        self._fill_table()
+
+    def find_missing(self):
+        from tkinter import filedialog
+        d = filedialog.askdirectory(title="Folder that holds the missing stack files",
+                                    parent=self.root)
+        if not d:
+            return
+        before = len(self.unit_errors)
+        if d not in self.search_dirs:
+            self.search_dirs.append(d)
+        self._refresh_units()
+        self.say(f"looked in {d}: {before - len(self.unit_errors)} of {before} .nd file(s) "
+                 f"now have their stacks")
 
     def add_files(self):
         from tkinter import filedialog
@@ -611,19 +909,27 @@ class App:
             self._refresh_units()
 
     def remove_files(self):
-        sel = set(self.listbox.curselection())
-        drop = {self.units[i].source for i in sel}
-        drop_paths = {os.path.abspath(s.path) for i in sel for s in self.units[i].channels.values()}
+        sel = [self._rows[i] for i in self.table.selection() if i in self._rows]
+        drop, drop_paths = set(), set()
+        for kind, x in sel:
+            if kind == "unit":
+                drop.add(x.source)
+                drop_paths |= {os.path.abspath(s.path) for s in x.channels.values()}
+            else:
+                drop.add(x)
         self.files = [f for f in self.files if f not in drop and os.path.abspath(f) not in drop_paths]
+        if any(os.path.isdir(f) for f in self.files) and sel:
+            self.say("images inside an added folder come back with the folder; remove the "
+                     "folder, or set their condition and leave them out in Stats")
         self._refresh_units()
 
     def clear_files(self):
-        self.files = []
+        self.files, self.cond_override, self.search_dirs = [], {}, []
         self._refresh_units()
 
     def choose_out(self):
         from tkinter import filedialog
-        d = filedialog.askdirectory(title="Results folder", parent=self.root)
+        d = filedialog.askdirectory(title="Where results go", parent=self.root)
         if d:
             self.out_var.set(d)
 
@@ -755,30 +1061,371 @@ class App:
         self.say(f"settings loaded from {p}")
 
     def _apply(self, d):
-        for k, v in self.vars.items():
-            if k in d:
-                v.set(str(d[k]))
-        if "signal_channel" in d:
-            self.sig_var.set(d["signal_channel"])
-        if "dapi_channel" in d:
-            self.dapi_var.set(d["dapi_channel"] or "(none)")
-        if d.get("modality"):
-            self.mod_var.set(d["modality"])
-        if "deconvolve" in d:
-            self.decon_var.set(bool(d["deconvolve"]))
-        if d.get("psf_mode") in [k for k, _ in self.PSF_CHOICES]:
-            self.psf_combo.current([k for k, _ in self.PSF_CHOICES].index(d["psf_mode"]))
-        if d.get("psf_file") and os.path.exists(d["psf_file"]):
-            self.psf_file = d["psf_file"]
-        if d.get("noise"):
-            self.noise_var.set(d["noise"])
-        if d.get("gpu"):
-            self.gpu_var.set(d["gpu"] != "cpu")
-        if d.get("z_projection") in [k for k, _ in self.Z_CHOICES]:
-            self.z_combo.current([k for k, _ in self.Z_CHOICES].index(d["z_projection"]))
-        if "shape_factors" in d:
-            self.shape_var.set(bool(d["shape_factors"]))
+        self._loading = True
+        try:
+            for k, v in self.vars.items():
+                if k in d:
+                    v.set(str(d[k]))
+            if "signal_channel" in d:
+                self.sig_var.set(d["signal_channel"])
+            if "dapi_channel" in d:
+                self.dapi_var.set(d["dapi_channel"] or "(none)")
+            if d.get("modality"):
+                self.mod_var.set(d["modality"])
+            if "deconvolve" in d:
+                self.decon_var.set(bool(d["deconvolve"]))
+            if d.get("psf_mode") in [k for k, _ in self.PSF_CHOICES]:
+                self.psf_combo.current([k for k, _ in self.PSF_CHOICES].index(d["psf_mode"]))
+            if d.get("psf_file") and os.path.exists(d["psf_file"]):
+                self.psf_file = d["psf_file"]
+            if d.get("noise"):
+                self.noise_var.set(d["noise"])
+            if d.get("gpu"):
+                self.gpu_var.set(d["gpu"] != "cpu")
+            if "reuse_deconvolutions" in d:
+                self.reuse_var.set(bool(d["reuse_deconvolutions"]))
+            if d.get("z_projection") in [k for k, _ in self.Z_CHOICES]:
+                self.z_combo.current([k for k, _ in self.Z_CHOICES].index(d["z_projection"]))
+            if "shape_factors" in d:
+                self.shape_var.set(bool(d["shape_factors"]))
+        finally:
+            self._loading = False
+        from wormendosome.params import microscope_for
+        self.micro_var.set(microscope_for(self._optics_values()) or self.CUSTOM)
         self._update_psf_label()
+        self._fill_table()
+        self._schedule_save()
+
+    # ---------------- running ---------------- #
+    def _progress(self, i, n, name):
+        self._cur_unit, self._n_units = i, max(n, 1)
+        def upd():
+            self.prog.config(maximum=max(n, 1), value=i)
+        self.root.after(0, upd)
+        if name.startswith("deconvolved"):
+            self.say(f"\n{name}. Draw the outline on each image as it opens.")
+            self._status("drawing outlines")
+        elif name in ("done", "stopped"):
+            self._status(name)
+        else:
+            self.say(f"[{i + 1}/{n}] {name}: reading and deconvolving...")
+            left = name[name.rfind("(about"):] if "(about" in name else ""
+            self._status(f"deconvolving {i + 1} of {n} {left}".strip())
+
+    def _decon_progress(self, k, n):
+        """Within one stack: moves the bar part of the way to the next stack."""
+        i = getattr(self, "_cur_unit", 0)
+        self.root.after(0, lambda: self.prog.config(value=i + min(k / max(n, 1), 1.0)))
+
+    def _notify(self, title, msg):
+        """A notification (Mac) or a beep (Windows), and the window brought forward,
+        for when the user has walked away during the deconvolutions."""
+        import subprocess
+        try:
+            if sys.platform == "darwin":
+                t = msg.replace('"', "'")
+                subprocess.Popen(["osascript", "-e", f'display notification "{t}" with title '
+                                  f'"{APP_NAME}" subtitle "{title}" sound name "Glass"'])
+            elif sys.platform.startswith("win"):
+                import winsound
+                winsound.MessageBeep(winsound.MB_ICONASTERISK)
+        except Exception:
+            pass
+        def front():
+            try:
+                self.root.bell()
+                self.root.deiconify()
+                self.root.lift()
+                self.root.attributes("-topmost", True)
+                self.root.after(800, lambda: self.root.attributes("-topmost", False))
+            except Exception:
+                pass
+        self.root.after(0, front)
+
+    def _choose_results_folder(self, base: str, sources: list):
+        """The folder this run writes into, and whether to continue an earlier run there.
+        Returns (folder, continue_earlier) or (None, None) when the user cancels."""
+        import datetime
+        import glob
+        from tkinter import messagebox
+        base = os.path.abspath(os.path.expanduser(base))
+        os.makedirs(base, exist_ok=True)
+
+        def state(d):
+            try:
+                with open(os.path.join(d, "run_state.json")) as fh:
+                    return json.load(fh)
+            except Exception:
+                return None
+
+        def counts(d):
+            n_dec = len(glob.glob(os.path.join(d, "deconvolved", "*_deconvolved.tif")))
+            n_out = 0
+            tp = os.path.join(d, "thresholds.csv")
+            if os.path.exists(tp):
+                with open(tp, encoding="utf-8-sig") as fh:
+                    n_out = max(sum(1 for _ in fh) - 1, 0)
+            return n_dec, n_out
+
+        def ask_continue(d):
+            n_dec, n_out = counts(d)
+            if not (n_dec or n_out):
+                return True
+            ans = messagebox.askyesnocancel(
+                TITLE, f"{os.path.basename(d) or d} already has results for some of these "
+                f"stacks: {n_dec} deconvolved stack(s) and {n_out} drawn outline(s).\n\n"
+                f"Yes: continue there - re-use them, and draw only the missing outlines.\n"
+                f"No: start again in a new folder.", parent=self.root)
+            return ans
+
+        if not self.newdir_var.get():
+            st = state(base)
+            mine = st and set(st.get("sources", [])) & set(sources)
+            if mine:
+                ans = ask_continue(base)
+                if ans is None:
+                    return None, None
+                if ans:
+                    return base, True
+                # "No": fall through to a new dated folder
+            else:
+                ours = {"deconvolved", "images", "rois", "classifiers", "per_animal.csv",
+                        "per_object.csv", "thresholds.csv", "report.html", "run_settings.txt",
+                        "run_state.json", ".DS_Store"}
+                other = [f for f in os.listdir(base) if f not in ours and not f.startswith(".")]
+                if other and not messagebox.askyesno(
+                        TITLE, f"{base} already holds {len(other)} other file(s) or folder(s) "
+                        f"(e.g. {other[0]}). Results will be added among them, and Stats may "
+                        f"pick up other result tables in its subfolders.\n\nWrite here anyway? "
+                        f"(No: tick 'a new dated folder for each run' instead.)", parent=self.root):
+                    return None, None
+                return base, False
+        # newest earlier results folder in base that covers some of these stacks
+        cands = []
+        for d in glob.glob(os.path.join(base, "wormendosome_results_*")):
+            st = state(d)
+            if st and set(st.get("sources", [])) & set(sources):
+                cands.append((os.path.getmtime(os.path.join(d, "run_state.json")), d))
+        if cands:
+            d = max(cands)[1]
+            ans = ask_continue(d)
+            if ans is None:
+                return None, None
+            if ans:
+                return d, True
+        stamp = datetime.date.today().isoformat()
+        d = os.path.join(base, f"wormendosome_results_{stamp}")
+        k = 2
+        while os.path.exists(d):
+            d = os.path.join(base, f"wormendosome_results_{stamp}_{k}")
+            k += 1
+        os.makedirs(d)
+        return d, False
+
+    def run(self):
+        from tkinter import messagebox
+        from wormendosome.batch import read_thresholds, RunStopped
+        if not self.units:
+            messagebox.showerror(TITLE, "Add some MetaMorph stacks first." +
+                                 (" The .nd files chosen have no stacks next to them; use "
+                                  "'Find missing stacks...'." if self.unit_errors else ""),
+                                 parent=self.root)
+            return
+        base = self.out_var.get().strip()
+        if not base:
+            messagebox.showerror(TITLE, "Choose where results go.", parent=self.root)
+            return
+        try:
+            params = self.params()
+        except ValueError as exc:
+            messagebox.showerror(TITLE, str(exc), parent=self.root)
+            return
+        if params.deconvolve and params.psf_mode == "session" and not params.psf_file:
+            messagebox.showerror(TITLE, "Make or choose a session PSF first, or choose the "
+                                 "theoretical or blind PSF.", parent=self.root)
+            return
+        self._fill_table()
+        if getattr(self, "_n_bad", 0):
+            if not messagebox.askyesno(TITLE, f"{self._n_bad} image(s) in the table have "
+                                       f"problems (shown in red) and would be skipped.\n\n"
+                                       f"Run with the others?", parent=self.root):
+                return
+        sources = sorted({os.path.abspath(u.source) for u in self.units})
+        outdir, cont = self._choose_results_folder(base, sources)
+        if outdir is None:
+            return
+        recorded = {}
+        tp = os.path.join(outdir, "thresholds.csv")
+        if os.path.exists(tp):
+            if cont:
+                recorded.update(read_thresholds(tp))
+            else:                                # keep the old outlines out of this run
+                import datetime
+                os.replace(tp, os.path.join(outdir, f"thresholds_before_"
+                                                    f"{datetime.datetime.now():%Y-%m-%d_%H%M}.csv"))
+        if self.recorded_path:
+            try:
+                recorded.update(read_thresholds(self.recorded_path))
+            except Exception as exc:
+                messagebox.showerror(TITLE, f"could not read {self.recorded_path}: {exc}", parent=self.root)
+                return
+        conds = self._conditions()
+        try:
+            import datetime
+            with open(os.path.join(outdir, "run_state.json"), "w") as fh:
+                json.dump({"app": TITLE, "started": datetime.datetime.now().isoformat(timespec="seconds"),
+                           "sources": sources, "inputs": self.files, "search_dirs": self.search_dirs,
+                           "conditions": conds}, fh, indent=1)
+        except OSError:
+            pass
+        self._run_params = params
+        self.out_var.set(base)
+        self._save_now()
+        self.run_btn.config(state="disabled")
+        self.say(f"\nresults: {outdir}" + (f"  (continuing: {len(recorded)} outline(s) re-used)"
+                                           if recorded and cont else ""))
+
+        def phase(name, seconds):
+            if name == "deconvolved" and seconds > 20:
+                self._notify("Deconvolution finished", "All stacks are deconvolved - time to "
+                             "draw the outlines.")
+
+        def work():
+            try:
+                res = run_batch(self.files, params, outdir, progress=self._progress,
+                                on_warning=lambda m: self.say("WARNING: " + m),
+                                review=self._review_from_worker, thresholds=recorded,
+                                classifier=self.classifier, decon_progress=self._decon_progress,
+                                search_dirs=self.search_dirs, conditions_by_label=conds,
+                                on_phase=phase)
+                self.say(f"\nanalysed {len(res['rows'])}, skipped {len(res['skipped'])}; "
+                         f"results in {outdir}")
+                self.last_out, self.last_report = outdir, res.get("report", "")
+                self.settings["last_results"] = outdir
+                save_settings(self.settings)
+                self.root.after(0, lambda: self.report_btn.state(
+                    ["!disabled"] if self.last_report else ["disabled"]))
+            except RunStopped:
+                self.say("run stopped before any image was analysed; the deconvolutions are "
+                         "saved, so the next run into the same folder starts with the outlines")
+                self.last_out = outdir
+            except RuntimeError as exc:
+                self.say(f"\nNOTHING ANALYSED: {exc}")
+                self.root.after(0, lambda m=str(exc): messagebox.showerror(
+                    TITLE, f"No image could be analysed.\n\n{m}", parent=self.root))
+            except Exception:
+                self.say("ERROR:\n" + traceback.format_exc())
+            finally:
+                self.root.after(0, lambda: self.run_btn.config(state="normal"))
+        from wormendosome.batch import run_batch
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---------------- figure panels ---------------- #
+    def figure_panels(self):
+        tk, ttk = self.tk, self.ttk
+        from tkinter import filedialog, messagebox
+        from wormendosome.figures import COLOURS
+        win = tk.Toplevel(self.root)
+        win.title("Figure panels")
+        f = ttk.Frame(win, padding=12)
+        f.pack(fill="both", expand=True)
+        pad = dict(padx=4, pady=4)
+        ttk.Label(f, text="Results folder").grid(row=0, column=0, sticky="w", **pad)
+        dvar = tk.StringVar(value=self.last_out or self.settings.get("last_panels_dir", ""))
+        ttk.Entry(f, textvariable=dvar, width=60).grid(row=0, column=1, sticky="ew", **pad)
+        ttk.Button(f, text="Choose...", command=lambda: dvar.set(
+            filedialog.askdirectory(title="Results folder (with a 'deconvolved' folder)",
+                                    parent=win) or dvar.get())).grid(row=0, column=2, **pad)
+        ttk.Label(f, text="Show").grid(row=1, column=0, sticky="w", **pad)
+        pf = ttk.Frame(f)
+        pf.grid(row=1, column=1, sticky="w")
+        how = tk.StringVar(value="maximum projection")
+        ttk.Combobox(pf, textvariable=how, state="readonly", width=20,
+                     values=["maximum projection", "sum projection", "one slice"]).pack(side="left")
+        ttk.Label(pf, text="  slice number (one slice)").pack(side="left")
+        zvar = tk.StringVar(value="")
+        ttk.Entry(pf, textvariable=zvar, width=5).pack(side="left", padx=4)
+        ttk.Label(pf, text="(empty = middle)").pack(side="left")
+        ttk.Label(f, text="Colour").grid(row=2, column=0, sticky="w", **pad)
+        col = tk.StringVar(value=self.settings.get("panel_colour", "gray"))
+        ttk.Combobox(f, textvariable=col, state="readonly", width=16,
+                     values=list(COLOURS)).grid(row=2, column=1, sticky="w", **pad)
+        ttk.Label(f, text="Display range").grid(row=3, column=0, sticky="nw", **pad)
+        rf = ttk.Frame(f)
+        rf.grid(row=3, column=1, sticky="w")
+        auto = tk.BooleanVar(value=True)
+        ttk.Radiobutton(rf, text="the same for every panel, from all images (0.05-99.95 "
+                                 "percentile)", variable=auto, value=True).pack(anchor="w")
+        mr = ttk.Frame(rf)
+        mr.pack(anchor="w")
+        ttk.Radiobutton(mr, text="the same for every panel, set:  min", variable=auto,
+                        value=False).pack(side="left")
+        lo, hi = tk.StringVar(), tk.StringVar()
+        ttk.Entry(mr, textvariable=lo, width=8).pack(side="left", padx=4)
+        ttk.Label(mr, text="max").pack(side="left")
+        ttk.Entry(mr, textvariable=hi, width=8).pack(side="left", padx=4)
+        ttk.Label(f, text="Scale bar µm").grid(row=4, column=0, sticky="w", **pad)
+        sbv = tk.StringVar(value=str(self.settings.get("panel_scale_um", 5)))
+        ttk.Entry(f, textvariable=sbv, width=6).grid(row=4, column=1, sticky="w", **pad)
+        crop = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text="crop each panel to its drawn outline (2 µm margin)",
+                        variable=crop).grid(row=5, column=1, sticky="w", **pad)
+        msg = ttk.Label(f, text="Panels, a contact sheet (PDF/PNG) grouped by condition and "
+                                "panels_settings.txt (display range etc. for the legend) go in "
+                                "figure_panels/ inside the results folder.", foreground="#555",
+                        wraplength=520)
+        msg.grid(row=6, column=0, columnspan=3, sticky="w", **pad)
+        bar = ttk.Frame(f)
+        bar.grid(row=7, column=0, columnspan=3, sticky="ew", **pad)
+        btn = ttk.Button(bar, text="Make panels")
+        btn.pack(side="left")
+        pb = ttk.Progressbar(bar, length=260)
+        pb.pack(side="left", padx=10)
+
+        def go():
+            d = dvar.get().strip()
+            try:
+                z = int(zvar.get()) if zvar.get().strip() else None
+                disp = None if auto.get() else (float(lo.get()), float(hi.get()))
+                sbar = float(sbv.get() or 0)
+            except ValueError:
+                messagebox.showerror(TITLE, "slice, min, max and scale bar must be numbers",
+                                     parent=win)
+                return
+            hw = {"maximum projection": "max", "sum projection": "sum", "one slice": "slice"}[how.get()]
+            self.settings.update(last_panels_dir=d, panel_colour=col.get(), panel_scale_um=sbar)
+            save_settings(self.settings)
+            btn.state(["disabled"])
+
+            def prog(k, n, name):
+                win.after(0, lambda: pb.config(maximum=max(n, 1), value=k))
+
+            def work():
+                from wormendosome.figures import make_panels
+                try:
+                    r = make_panels(d, hw, z, col.get(), disp, scale_bar_um=sbar,
+                                    crop_to_outline=crop.get(), progress=prog)
+                    text = (f"{r['n']} panels in {r['folder']} (display range "
+                            f"{r['range'][0]:.4g}-{r['range'][1]:.4g} for all)")
+                    self.say(text)
+                    win.after(0, lambda: msg.config(text=text, foreground="#060"))
+                    self._open_folder(r["folder"])
+                except Exception as exc:
+                    win.after(0, lambda m=str(exc): messagebox.showerror(TITLE, m, parent=win))
+                finally:
+                    win.after(0, lambda: btn.state(["!disabled"]))
+            threading.Thread(target=work, daemon=True).start()
+        btn.config(command=go)
+
+    def _open_folder(self, path):
+        import subprocess
+        try:
+            if sys.platform == "darwin":
+                subprocess.Popen(["open", path])
+            elif sys.platform.startswith("win"):
+                os.startfile(path)
+        except Exception:
+            pass
 
     # ---------------- results ---------------- #
     def open_report(self):
@@ -793,11 +1440,11 @@ class App:
         except Exception as exc:
             messagebox.showerror(TITLE, f"Stats window unavailable: {exc}", parent=self.root)
             return
-        folders = ([self.last_out] if self.last_out and
-                   os.path.exists(os.path.join(self.last_out, "per_animal.csv")) else [])
-        open_window(self.root, folders)
+        # only this run's own table: adding the folder would also pull in every
+        # per_animal.csv in its subfolders (e.g. older runs of other apps)
+        csv_path = os.path.join(self.last_out, "per_animal.csv") if self.last_out else ""
+        open_window(self.root, [csv_path] if csv_path and os.path.exists(csv_path) else [])
 
-    # ---------------- running ---------------- #
     def _review_from_worker(self, prep, index, total):
         from wormendosome.review import ThresholdReview
         ev = threading.Event()
@@ -823,77 +1470,21 @@ class App:
         ev.wait()
         return box
 
-    def _progress(self, i, n, name):
-        def upd():
-            self.prog.config(maximum=max(n, 1), value=i)
-        self.root.after(0, upd)
-        if name not in ("done", "stopped"):
-            self.say(f"[{i + 1}/{n}] {name}: reading and deconvolving...")
-
-    def run(self):
-        from tkinter import messagebox
-        from wormendosome.batch import run_batch, read_thresholds, group_by_folder, group_by_prefix, RunStopped
-        if not self.units:
-            messagebox.showerror(TITLE, "Add some MetaMorph stacks first.", parent=self.root)
-            return
-        outdir = self.out_var.get().strip()
-        if not outdir:
-            messagebox.showerror(TITLE, "Choose a results folder.", parent=self.root)
-            return
-        try:
-            params = self.params()
-        except ValueError as exc:
-            messagebox.showerror(TITLE, str(exc), parent=self.root)
-            return
-        if params.deconvolve and params.psf_mode == "session" and not params.psf_file:
-            messagebox.showerror(TITLE, "Make or choose a session PSF first, or choose the "
-                                 "theoretical or blind PSF.", parent=self.root)
-            return
-        recorded = {}
-        if self.recorded_path:
-            try:
-                recorded = read_thresholds(self.recorded_path)
-            except Exception as exc:
-                messagebox.showerror(TITLE, f"could not read {self.recorded_path}: {exc}", parent=self.root)
-                return
-        srcs = [u.source for u in self.units]
-        mode = self.cond_var.get()
-        conds = (group_by_folder(srcs) if mode == "folder" else
-                 group_by_prefix(srcs) if mode == "prefix" else {})
-        self._run_params = params
-        self.settings.update(params=params.to_dict(), outdir=outdir, conditions=mode)
-        save_settings(self.settings)
-        self.run_btn.config(state="disabled")
-
-        def work():
-            try:
-                res = run_batch(self.files, params, outdir, conditions=conds,
-                                progress=self._progress,
-                                on_warning=lambda m: self.say("WARNING: " + m),
-                                review=self._review_from_worker, thresholds=recorded,
-                                classifier=self.classifier)
-                self.say(f"\nanalysed {len(res['rows'])}, skipped {len(res['skipped'])}; "
-                         f"results in {outdir}")
-                self.last_out, self.last_report = outdir, res.get("report", "")
-                self.root.after(0, lambda: self.report_btn.state(
-                    ["!disabled"] if self.last_report else ["disabled"]))
-            except RunStopped:
-                self.say("run stopped before any image was analysed; nothing written")
-            except RuntimeError as exc:
-                self.say(f"\nNOTHING ANALYSED: {exc}")
-                self.root.after(0, lambda m=str(exc): messagebox.showerror(
-                    TITLE, f"No image could be analysed.\n\n{m}", parent=self.root))
-            except Exception:
-                self.say("ERROR:\n" + traceback.format_exc())
-            finally:
-                self.root.after(0, lambda: self.run_btn.config(state="normal"))
-        threading.Thread(target=work, daemon=True).start()
-
 
 def main_gui() -> int:
     import tkinter as tk
     root = tk.Tk()
-    App(root)
+    root.title(TITLE)
+    # something on screen at once; the window itself is built next
+    splash = tk.Label(root, text=f"{TITLE}\n\nstarting...", font=("", 14), padx=60, pady=40)
+    splash.pack()
+    root.update()
+    try:
+        splash.destroy()
+        App(root)
+    except Exception:
+        import traceback as _tb
+        tk.Label(root, text="could not start:\n" + _tb.format_exc(), justify="left").pack()
     root.mainloop()
     return 0
 
