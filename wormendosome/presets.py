@@ -9,7 +9,7 @@ import json
 from dataclasses import fields
 
 from . import __version__
-from .pipeline import Params
+from .params import Params
 
 FORMAT = "wormendosome_settings"
 # run-specific choices that do not belong in a preset

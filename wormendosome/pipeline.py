@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import os
+import time
 from dataclasses import asdict, dataclass, field
 from types import SimpleNamespace
 
@@ -24,60 +25,7 @@ from .metamorph import Unit, pick_channel
 from .shape import shape_factors, stability_scan
 
 
-@dataclass
-class Params:
-    """Every analysis parameter, recorded verbatim into run_settings.txt."""
-    # channels
-    signal_channel: str = ""          # part of the channel name; "" = the only / first channel
-    dapi_channel: str = ""            # part of the DAPI channel's name; "" = no granule masking
-    # calibration, used only when the file does not record it (0 = must be in the file)
-    pixel_size_um: float = 0.0
-    z_step_um: float = 0.0
-    # optics (for the theoretical PSF and the blind estimate)
-    # defaults: Grant lab X-Light V2 (60 um pinholes), 100x/1.46 oil, LDI 470 nm,
-    # Chroma 519/26 emission
-    na: float = 1.46
-    n_immersion: float = 1.515
-    em_nm: float = 519.0
-    ex_nm: float = 470.0
-    modality: str = "spinning_disk"   # 'spinning_disk' or 'widefield'
-    pinhole_um: float = 60.0
-    magnification: float = 100.0
-    crosstalk: float = 0.5            # light through neighbouring pinholes (share of the PSF)
-    # deconvolution
-    deconvolve: bool = True
-    psf_mode: str = "session"         # 'session' (saved PSF file), 'theoretical', 'blind'
-    psf_file: str = ""
-    decon_iterations: int = 40
-    gpu: str = "auto"                 # 'auto' (use a GPU when one works) or 'cpu'
-    noise: str = "high"               # 'none', 'low', 'medium', 'high'
-    z_projection: str = "max"         # 'max', 'sum' or 'each' (every slice)
-    # gut granules (DAPI channel)
-    granule_k_sigma: float = 3.0
-    granule_dilate_um: float = 0.3
-    granule_min_area_um2: float = 0.1
-    # puncta
-    puncta_k_sigma: float = 2.5
-    puncta_min_area_um2: float = 0.05
-    puncta_smooth_px: float = 1.0
-    background_radius_um: float = 0.0
-    shape_factors: bool = True
-    shape_stability: bool = False
-    # outputs and re-use
-    save_tifs: bool = True
-    save_deconvolved_stack: bool = True
-    save_qc: bool = True
-    thresholds_file: str = ""
-    classifier_file: str = ""
-
-    def to_dict(self):
-        return asdict(self)
-
-    def optics(self, pixel_um: float, z_step_um: float) -> D.Optics:
-        return D.Optics(na=self.na, n_immersion=self.n_immersion, em_nm=self.em_nm,
-                        ex_nm=self.ex_nm, pixel_um=pixel_um, z_step_um=z_step_um,
-                        modality=self.modality, pinhole_um=self.pinhole_um,
-                        magnification=self.magnification, crosstalk=self.crosstalk)
+from .params import Params  # noqa: E402  (re-exported)
 
 
 def safe_name(name: str) -> str:
@@ -194,7 +142,7 @@ def _calibration(stack, params: Params, label: str, warn) -> "tuple[float, float
     elif params.pixel_size_um and abs(px - params.pixel_size_um) > 0.01 * px:
         warn(f"{label}: the file records {px:.4g} µm pixels; the calibration setting "
              f"({params.pixel_size_um:g}) is only used for files that do not record it")
-    if stack.n_z > 1 and dz is None:
+    if stack.n_z > 1 and dz is None and params.deconvolve:   # only 3-D deconvolution needs it
         if not params.z_step_um:
             raise ValueError("the z step is not recorded in the file; enter it under "
                              "Calibration")
@@ -202,8 +150,142 @@ def _calibration(stack, params: Params, label: str, warn) -> "tuple[float, float
     return float(px), float(dz or params.z_step_um or 0.2)
 
 
+# --------------------------------------------------------------------------- #
+# saved deconvolutions
+
+DECON_CACHE_VERSION = 1      # raise when the deconvolution itself changes
+DECON_DIR = "deconvolved"            # in the results folder
+EARLIER_DIR = "earlier_settings"     # inside DECON_DIR
+
+
+def _file_fingerprint(path: str) -> str:
+    """Name, size and a hash of the first and last MB: the same stack is recognised
+    after it is moved or copied, and a changed one is not."""
+    import hashlib
+    size = os.path.getsize(path)
+    h = hashlib.sha1()
+    with open(path, "rb") as fh:
+        h.update(fh.read(1 << 20))
+        if size > (2 << 20):
+            fh.seek(-(1 << 20), os.SEEK_END)
+            h.update(fh.read(1 << 20))
+    return f"{os.path.basename(path)}|{size}|{h.hexdigest()}"
+
+
+def decon_cache_key(stack_path: str, params: Params, px: float, dz: float) -> str:
+    """Everything the deconvolution depends on.  The GPU / CPU choice is left out:
+    both give the same result (they are checked to agree before a GPU is used)."""
+    import hashlib
+    import json
+    psf_id = ""
+    if params.psf_mode == "session" and params.psf_file:
+        psf_id = _file_fingerprint(params.psf_file)
+    k = dict(v=DECON_CACHE_VERSION, stack=_file_fingerprint(stack_path),
+             px=round(float(px), 6), dz=round(float(dz or 0), 6),
+             psf_mode=params.psf_mode, psf=psf_id, na=params.na,
+             n_immersion=params.n_immersion, em_nm=params.em_nm, ex_nm=params.ex_nm,
+             modality=params.modality, pinhole_um=params.pinhole_um,
+             magnification=params.magnification, crosstalk=params.crosstalk,
+             iterations=int(params.decon_iterations), noise=params.noise)
+    return hashlib.sha1(json.dumps(k, sort_keys=True).encode()).hexdigest()[:20]
+
+
+def decon_settings_text(params: Params, info: dict) -> dict:
+    """Human-readable record of how a deconvolved stack was made (written next to it)."""
+    return {"PSF": info.get("source", ""),
+            "PSF file": os.path.basename(params.psf_file) if params.psf_mode == "session" else "",
+            "iterations": int(params.decon_iterations), "noise": params.noise,
+            "optics": (f"NA {params.na}, n {params.n_immersion}, ex {params.ex_nm:g} nm, "
+                       f"em {params.em_nm:g} nm, {params.modality}, pinholes "
+                       f"{params.pinhole_um:g} um at {params.magnification:g}x, pinhole "
+                       f"leak {params.crosstalk:g}")}
+
+
+def _stack_paths(folder: str, stem: str, key: "str | None" = None):
+    base = os.path.join(folder, f"{stem}_deconvolved" + (f"_{key[:10]}" if key else ""))
+    return base + ".tif", base + ".json"
+
+
+def _read_json(path):
+    import json
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+
+
+def _move_pair(src: tuple, dst: tuple):
+    os.makedirs(os.path.dirname(dst[0]), exist_ok=True)
+    for a, b in zip(src, dst):
+        if os.path.exists(a):
+            os.replace(a, b)
+
+
+def load_saved_deconvolution(folder: str, stem: str, key: str, shape):
+    """The saved deconvolution of this stack with these settings, or None.  The one
+    made with the latest settings is in ``folder``; ones made with other settings are
+    in ``folder/earlier_settings``.  A match found there is moved back to ``folder``
+    (and the one it replaces moved out), so ``folder`` always holds the stacks used by
+    the latest run."""
+    import tifffile as _tf
+    main = _stack_paths(folder, stem)
+    meta = _read_json(main[1])
+    if not (meta and meta.get("key") == key and os.path.exists(main[0])):
+        old = _stack_paths(os.path.join(folder, EARLIER_DIR), stem, key)
+        old_meta = _read_json(old[1])
+        if not (old_meta and old_meta.get("key") == key and os.path.exists(old[0])):
+            return None
+        if meta and meta.get("key"):
+            _move_pair(main, _stack_paths(os.path.join(folder, EARLIER_DIR), stem, meta["key"]))
+        _move_pair(old, main)
+        meta = old_meta
+    try:
+        arr = _tf.imread(main[0])
+    except Exception:
+        return None
+    arr = np.asarray(arr, np.float32).reshape(arr.shape[-3:] if arr.ndim >= 3 else arr.shape)
+    if arr.shape != tuple(shape):
+        return None
+    return arr, meta, main[0]
+
+
+def save_deconvolution(folder: str, stem: str, key: str, decon: np.ndarray, info: dict,
+                       params: Params, px_um: float, dz_um: float, source_file: str) -> str:
+    """Write a deconvolved stack as a calibrated 32-bit TIFF (opens in FIJI with its
+    pixel size and z step), with a .json saying how it was made."""
+    import json
+    os.makedirs(folder, exist_ok=True)
+    main = _stack_paths(folder, stem)
+    meta = _read_json(main[1])
+    if meta and meta.get("key") and meta.get("key") != key:     # keep the earlier one
+        _move_pair(main, _stack_paths(os.path.join(folder, EARLIER_DIR), stem, meta["key"]))
+    tmp = main[0][:-4] + ".part.tif"            # written whole, then renamed, so a
+    _imwrite(tmp, decon, px_um, dz_um)          # stopped run leaves no half file
+    os.replace(tmp, main[0])
+    rec = {"key": key, "made": time.strftime("%Y-%m-%d %H:%M"),
+           "from": source_file, "pixel_um": px_um, "z_step_um": dz_um,
+           "computed on": info.get("device") or "CPU",
+           **decon_settings_text(params, info),
+           "sa_waves": info.get("sa_waves"), "fwhm": info.get("fwhm", {}),
+           "source": info.get("source", ""), "app": f"{APP_NAME} {__version__}"}
+    with open(main[1] + ".part", "w") as fh:
+        json.dump(rec, fh, indent=1, default=float)
+    os.replace(main[1] + ".part", main[1])
+    return main[0]
+
+
+def unit_stem(unit: Unit, with_folder: bool = False) -> str:
+    """File-name stem for a unit's outputs; ``with_folder`` prefixes the folder name,
+    used when two units in a run share a name."""
+    lab = unit.label.replace(".nd", "")
+    if with_folder:
+        lab = os.path.basename(os.path.dirname(os.path.abspath(unit.source))) + "_" + lab
+    return safe_name(lab)
+
+
 def prepare_unit(unit: Unit, params: Params, psfs: PSFProvider, on_warning=None,
-                 progress=None) -> list:
+                 progress=None, decon_dir: "str | None" = None, stem: "str | None" = None) -> list:
     """Read, deconvolve and project one unit.  Returns a list of 'prep' dicts: one,
     or one per slice when ``z_projection`` is 'each'."""
     label = unit.label
@@ -220,7 +302,21 @@ def prepare_unit(unit: Unit, params: Params, psfs: PSFProvider, on_warning=None,
     sat = int((raw >= top).any(axis=0).sum()) if top else -1
     bg = D.estimate_background(data)
     info = {"source": "none", "sa_waves": float("nan"), "fwhm": {}}
-    if params.deconvolve:
+    saved, key, stack_file = None, None, ""
+    stem = stem or unit_stem(unit)
+    if params.deconvolve and decon_dir:
+        try:
+            key = decon_cache_key(st.path, params, px, dz)
+            if params.reuse_deconvolutions:
+                saved = load_saved_deconvolution(decon_dir, stem, key, data.shape)
+        except OSError:
+            key = None
+    if saved is not None:
+        decon, inf, stack_file = saved
+        info = {"source": inf.get("source", ""), "sa_waves": float(inf.get("sa_waves") or float("nan")),
+                "fwhm": inf.get("fwhm", {}) or {}, "cached": True,
+                "device": f"saved {inf.get('made', '')} ({inf.get('computed on') or 'CPU'})"}
+    elif params.deconvolve:
         pr = psfs.get(data, px, dz, label)
         psf = pr["psf"]
         D.GPU_MODE = params.gpu
@@ -230,6 +326,12 @@ def prepare_unit(unit: Unit, params: Params, psfs: PSFProvider, on_warning=None,
         f = D.psf_fwhm(psf if psf.shape[0] > 1 else np.repeat(psf, 3, axis=0), px, dz or 1.0)
         info = {"source": pr["source"], "sa_waves": pr["sa_waves"], "fwhm": f, "psf": psf,
                 "device": D.LAST_DEVICE}
+        if decon_dir and key:
+            try:
+                stack_file = save_deconvolution(decon_dir, stem, key, decon, info, params,
+                                                px, dz, st.path)
+            except OSError as exc:
+                warn(f"{label}: could not save the deconvolved stack ({exc})")
     else:
         decon = np.maximum(data - bg, 0)
     raw_proj = np.maximum(data.max(axis=0) - bg, 0)
@@ -269,7 +371,8 @@ def prepare_unit(unit: Unit, params: Params, psfs: PSFProvider, on_warning=None,
                                else f"{sig_name} before deconvolution"),
                 "dapi": dapi_proj, "raw_proj": raw_proj if z is None else np.maximum(data[z] - bg, 0),
                 "background": bg, "decon": info, "z": z, "n_z": data.shape[0],
-                "decon_stack": decon if (params.save_deconvolved_stack and z in (None, 0)) else None,
+                "decon_stack": None, "decon_stack_file": stack_file if z in (None, 0) else "",
+                "stem": safe_name(stem + lab[len(label):]) if lab != label else stem,
                 "channel": sig_name, "dapi_channel": dapi_name or ""}
         if dapi_proj is not None:
             prep["exclude_fn"] = (lambda roi, _d=dapi_proj: granule_mask(_d, roi, params, acq.pixel_size_nm))
@@ -448,10 +551,8 @@ def save_outputs(result: dict, outdir: str, stem: str, params: Params) -> list:
                          else f"{stem}_projection.tif")
         _imwrite(p, result["gfp"], px_um)
         written.append(p)
-    if params.save_deconvolved_stack and params.deconvolve and prep.get("decon_stack") is not None:
-        p = os.path.join(outdir, f"{stem}_deconvolved_stack.tif")
-        _imwrite(p, prep["decon_stack"], px_um, result["acq"].z_step_um)
-        written.append(p)
+    if prep.get("decon_stack_file"):
+        written.append(prep["decon_stack_file"])
     if params.save_qc:
         written.append(_qc_panel(result, outdir, stem, params))
     return written

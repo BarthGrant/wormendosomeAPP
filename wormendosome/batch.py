@@ -5,12 +5,13 @@ from __future__ import annotations
 import os
 import re
 import csv
+import time
 
 import numpy as np
 
 from .metamorph import collect_inputs, find_units
 from .pipeline import (Params, PSFProvider, prepare_unit, finish_image, save_outputs,
-                       write_run_settings, safe_name)
+                       write_run_settings, safe_name, DECON_DIR, unit_stem)
 
 
 def group_by_prefix(files: list) -> dict:
@@ -88,6 +89,30 @@ def save_outline(mask: np.ndarray, outdir: str, stem: str, pixel_size_nm: float)
     return p
 
 
+def write_thresholds(outdir: str, used: list):
+    """Write thresholds.csv: this run's outlines, plus any earlier ones in the file for
+    images this run has not reached (so stopping part-way loses nothing)."""
+    path = os.path.join(outdir, "thresholds.csv")
+    mine = {u["file"] for u in used}
+    keep = []
+    if os.path.exists(path):
+        try:
+            with open(path, newline="", encoding="utf-8-sig") as fh:
+                keep = [r for r in csv.DictReader(fh) if r.get("file") and r["file"] not in mine]
+        except Exception:
+            keep = []
+    rows = used + keep
+    if not rows:
+        return
+    keys = list(dict.fromkeys(k for r in rows for k in r))
+    tmp = path + ".part"
+    with open(tmp, "w", newline="") as fh:
+        wtr = csv.DictWriter(fh, fieldnames=keys)
+        wtr.writeheader()
+        wtr.writerows(rows)
+    os.replace(tmp, path)
+
+
 def load_outline(path: str) -> np.ndarray:
     import tifffile
     return tifffile.imread(path) > 0
@@ -97,7 +122,8 @@ def run_batch(files: list, params: Params, outdir: str,
               conditions: "dict | None" = None, progress=None, on_warning=None,
               per_object_csv: bool = True, review=None,
               thresholds: "dict | None" = None, classifier=None,
-              decon_progress=None) -> dict:
+              decon_progress=None, search_dirs=(), conditions_by_label: "dict | None" = None,
+              on_phase=None) -> dict:
     """Analyse MetaMorph stacks (.nd files, .stk / .tif stacks or folders) and write
     all outputs into ``outdir``.
 
@@ -106,7 +132,11 @@ def run_batch(files: list, params: Params, outdir: str,
     total)``, which returns ``{'action': 'accept', 'mask', 'puncta', 'upper', ...}``,
     ``{'action': 'skip'}`` or ``{'action': 'stop'}``.  Images with neither are
     skipped.  ``conditions`` maps a unit's source (its .nd file, or the stack path
-    without the channel suffix) to a condition name.
+    without the channel suffix) to a condition name; ``conditions_by_label`` (unit
+    label -> condition) overrides it.  ``thresholds.csv`` is rewritten after every
+    image, so a run that is stopped or quits can be continued later.  ``on_phase(name,
+    seconds)`` is called when the deconvolution phase ends ('deconvolved') and at the
+    end ('done').
     """
     os.makedirs(outdir, exist_ok=True)
     conditions = conditions or {}
@@ -141,7 +171,7 @@ def run_batch(files: list, params: Params, outdir: str,
 
     psfs = PSFProvider(params, on_warning=_warn)
     try:
-        units = find_units(collect_inputs(files))
+        units = find_units(collect_inputs(files), search_dirs)
     except Exception as exc:
         raise RuntimeError(f"could not read the chosen files: {exc}")
     if not units:
@@ -149,18 +179,54 @@ def run_batch(files: list, params: Params, outdir: str,
     n_units = len(units)
     done_units = []
     k_img = 0
+
+    # Phase 1: read and deconvolve every stack before any outline is drawn, so the
+    # slow part runs unattended and the outlines can then be drawn one after another.
+    # Deconvolved 3-D stacks are written out as they are made and not kept in memory.
+    prepared = []
+    n_reused = 0
+    decon_dir = (os.path.join(outdir, DECON_DIR) if params.deconvolve and
+                 (params.save_deconvolved_stack or params.reuse_deconvolutions) else None)
+    names = [u.label for u in units]
+    dup = {n for n in names if names.count(n) > 1}     # same name in different folders
+    t0 = time.time()
     for i, unit in enumerate(units):
         if progress:
-            progress(i, n_units, unit.label)
+            eta = ""
+            if i:
+                left = (time.time() - t0) / i * (n_units - i)
+                eta = (f" (about {left / 60:.0f} min left)" if left >= 90
+                       else f" (about {left:.0f} s left)")
+            progress(i, n_units, unit.label + eta)
         try:
             preps = prepare_unit(unit, params, psfs, on_warning=_image_warn,
-                                 progress=decon_progress)
+                                 progress=decon_progress, decon_dir=decon_dir,
+                                 stem=unit_stem(unit, unit.label in dup))
         except Exception as exc:
             skipped.append((unit.label, str(exc)))
             _warn(f"SKIPPED {unit.label}: {exc}")
             continue
+        if preps and preps[0]["decon"].get("cached"):
+            n_reused += 1
         done_units.append(unit)
+        prepared.append((unit, preps))
+    n_imgs = sum(len(p) for _, p in prepared)
+    el = time.time() - t0
+    took = f"{el / 60:.1f} min" if el >= 90 else f"{el:.0f} s"
+    if progress:
+        what = f"deconvolved {len(prepared) - n_reused}"
+        if n_reused:
+            what += f" and reused {n_reused} saved deconvolution(s)"
+        progress(n_units, n_units, f"{what} of {n_units} stack(s) in {took}; "
+                                   f"{n_imgs} image(s) to outline")
+    if on_phase:
+        on_phase("deconvolved", el)
+
+    # Phase 2: outlines (drawn, or re-used from an earlier run) and puncta.
+    pos = -1
+    for unit, preps in prepared:
         for prep in preps:
+            pos += 1
             name = prep["label"]
             punc_t = upper = mask = None
             use_clf, cut = None, None
@@ -187,7 +253,7 @@ def run_batch(files: list, params: Params, outdir: str,
                         mask = None
                 source = "earlier run"
             if mask is None and review is not None:
-                decision = review(prep, k_img, None)
+                decision = review(prep, pos, n_imgs)
                 act = decision.get("action")
                 if act == "stop":
                     stopped = True
@@ -222,7 +288,7 @@ def run_batch(files: list, params: Params, outdir: str,
                 _warn(f"SKIPPED {name}: {exc}")
                 continue
             r = res["row"]
-            stem = safe_name(name.replace(".nd", ""))
+            stem = prep.get("stem") or safe_name(name.replace(".nd", ""))
             mp = save_outline(mask, outdir, stem, prep["acq"].pixel_size_nm)
             used.append(dict(file=name, set=source, outline="drawn",
                              outline_mask=os.path.relpath(mp, outdir),
@@ -233,8 +299,11 @@ def run_batch(files: list, params: Params, outdir: str,
                              classifier_file=_clf_file(use_clf) if use_clf is not None else "",
                              puncta_threshold_auto=r["puncta_threshold_auto"],
                              puncta_k_sigma_effective=r["puncta_k_sigma_effective"]))
-            r["condition"] = conditions.get(unit.source, "")
+            r["condition"] = (conditions_by_label or {}).get(unit.label,
+                                                             conditions.get(unit.source, ""))
+            r["image_stem"] = stem
             rows.append(r)
+            write_thresholds(outdir, used)        # after every image: a stopped run resumes
             written = save_outputs(res, os.path.join(outdir, "images"), stem, params)
             outputs += written
             qc_paths.append(next((w for w in written if w.endswith("_QC.png")), ""))
@@ -243,7 +312,9 @@ def run_batch(files: list, params: Params, outdir: str,
                 for j in range(len(po["area_um2"])):
                     per_obj.append(dict(file=name, condition=r["condition"], object_id=j + 1,
                                         **{k: float(po[k][j]) for k in po}))
-            prep["decon_stack"] = None
+            for k in ("gfp", "gfp_seg", "autofluor", "roi_smoothed", "raw_proj", "dapi",
+                      "decon_stack", "exclude_fn"):
+                prep[k] = None          # free memory once an image is finished
         if stopped:
             break
     if progress:
@@ -260,10 +331,7 @@ def run_batch(files: list, params: Params, outdir: str,
         _warn("the images in this run have different pixel sizes or z steps; puncta counts "
               "and areas can be compared, but intensities only between images taken alike")
 
-    with open(os.path.join(outdir, "thresholds.csv"), "w", newline="") as fh:
-        wtr = csv.DictWriter(fh, fieldnames=list(used[0].keys()))
-        wtr.writeheader()
-        wtr.writerows(used)
+    write_thresholds(outdir, used)
     with open(os.path.join(outdir, "per_animal.csv"), "w", newline="") as fh:
         keys = list(dict.fromkeys(k for r in rows for k in r))
         wtr = csv.DictWriter(fh, fieldnames=keys)
@@ -276,11 +344,20 @@ def run_batch(files: list, params: Params, outdir: str,
             wtr.writerows(per_obj)
     write_run_settings(os.path.join(outdir, "run_settings.txt"), params, psfs.describe(),
                        done_units, conditions, warns, used)
+    if decon_dir:
+        with open(os.path.join(outdir, "run_settings.txt"), "a") as fh:
+            fh.write(f"\nDECONVOLVED STACKS\n  {DECON_DIR}/<name>_deconvolved.tif (32-bit, "
+                     f"calibrated; a .json beside each says how it was made); {n_reused} of "
+                     f"{len(done_units)} re-used from an earlier run with the same stack and "
+                     f"deconvolution settings. Stacks made with other settings are kept in "
+                     f"{DECON_DIR}/earlier_settings/\n")
     if clf_used:
         with open(os.path.join(outdir, "run_settings.txt"), "a") as fh:
             fh.write(f"\nPUNCTA CLASSIFIERS ({len(clf_used)}; only load classifier files you trust)\n")
             for rel, summ in clf_used:
                 fh.write(f"  {rel}: {summ}\n")
+    if on_phase:
+        on_phase("done", 0.0)
     report = ""
     try:
         from .report import write_report

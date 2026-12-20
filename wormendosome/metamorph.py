@@ -161,6 +161,8 @@ def read_stack_info(path: str, channel: str = "") -> Stack:
             st.n_z = len(tf.pages)
             if tf.series and tf.series[0].ndim >= 3:
                 st.n_z = int(np.prod(tf.series[0].shape[:-2]))
+            elif tf.series and tf.series[0].ndim == 2:
+                st.n_z = 1          # one plane (MetaMorph may add a second, non-image page)
             props = _flatten(_metaseries_props(page.description or ""))
             if props:
                 cal = _as_float(props.get("spatial-calibration-x"))
@@ -218,7 +220,17 @@ def _norm_name(stem: str) -> str:
     return re.sub(r"[^a-z0-9]", "", stem.lower())
 
 
-def units_from_nd(path: str) -> list:
+class MissingStacks(ValueError):
+    """An .nd file whose stack files were not found; ``expected`` lists their names."""
+
+    def __init__(self, msg, expected=()):
+        super().__init__(msg)
+        self.expected = list(expected)
+
+
+def units_from_nd(path: str, search_dirs=()) -> list:
+    """Units of one .nd file.  Its stacks are looked for next to it, then in
+    ``search_dirs`` (folders the user pointed to), then in the folder above it."""
     nd = read_nd(path)
     folder = os.path.dirname(path)
     base = os.path.splitext(os.path.basename(path))[0]
@@ -232,11 +244,21 @@ def units_from_nd(path: str) -> list:
     waves = [nd.get(f"WaveName{i}", f"w{i}") for i in range(1, n_w + 1)]
     # MetaMorph writes some characters of a wave name differently in file
     # names (L_Confoc_Red -> _w1L-Confoc-Red), so match on letters and digits only
+    def index(d):
+        out = {}
+        for f in glob.glob(os.path.join(glob.escape(d), "*")):
+            stem, ext = os.path.splitext(os.path.basename(f))
+            if ext.lower() in (".stk", ".tif", ".tiff") and "_thumb" not in stem.lower():
+                out.setdefault(_norm_name(stem), f)
+        return out
+    places = [folder] + [d for d in search_dirs if d and os.path.isdir(d)]
+    parent = os.path.dirname(os.path.abspath(folder))
+    if parent and parent != os.path.abspath(folder):
+        places.append(parent)
     files = {}
-    for f in glob.glob(os.path.join(folder, "*")):
-        stem, ext = os.path.splitext(os.path.basename(f))
-        if ext.lower() in (".stk", ".tif", ".tiff") and "_thumb" not in stem.lower():
-            files.setdefault(_norm_name(stem), f)
+    for d in places:
+        for k, f in index(d).items():
+            files.setdefault(k, f)
     units = []
     for s in range(1, n_s + 1):
         stage = nd.get(f"Stage{s}", "")
@@ -267,8 +289,13 @@ def units_from_nd(path: str) -> list:
             label = f"{base}.nd" + (f" [{', '.join(tags)}]" if tags else "")
             units.append(Unit(label=label, channels=chans, source=path))
     if not units:
-        raise ValueError(f"{os.path.basename(path)}: none of the stack files it lists "
-                         f"were found next to it")
+        exp = []
+        for i, w in enumerate(waves, start=1):
+            stem = base + (f"_w{i}{w}".replace("_", "-").replace("-w", "_w", 1) if do_wave else "")
+            exp.append(stem + (" (+ _s/_t parts)" if (do_stage or do_t) else "") + ".TIF")
+        raise MissingStacks(f"{os.path.basename(path)}: its stack files ({', '.join(exp)}) "
+                            f"are not in its folder, the folder above it, or a folder chosen "
+                            f"with 'Find missing stacks...'", exp)
     return units
 
 
@@ -305,13 +332,22 @@ def units_from_stacks(paths: list) -> list:
     return [Unit(label=os.path.basename(k), channels=groups[k], source=k) for k in order]
 
 
-def find_units(paths: list) -> list:
-    """Analysis units for the chosen files (.nd files and/or stacks)."""
+def find_units(paths: list, search_dirs=(), errors: "list | None" = None) -> list:
+    """Analysis units for the chosen files (.nd files and/or stacks).  With ``errors``
+    (a list), an .nd that cannot be read is recorded there as (path, exception) and the
+    others are still returned; without it the first such error is raised."""
     nds = [p for p in paths if p.lower().endswith(".nd")]
     covered = set()
     units = []
     for nd in nds:
-        for u in units_from_nd(nd):
+        try:
+            found = units_from_nd(nd, search_dirs)
+        except Exception as exc:
+            if errors is None:
+                raise
+            errors.append((nd, exc))
+            continue
+        for u in found:
             units.append(u)
             covered.update(os.path.abspath(s.path) for s in u.channels.values())
     loose = [p for p in paths if p.lower().endswith(STACK_EXTS)
@@ -355,4 +391,7 @@ def pick_channel(names: list, wanted: str) -> "str | None":
         return None
     w = wanted.lower()
     hits = [n for n in names if w in n.lower()]
+    if not hits:            # 'L_Confoc_GFP' (from an .nd) and 'GFP' (a loose stack) match
+        wn = _norm_name(wanted)
+        hits = [n for n in names if _norm_name(n) and (_norm_name(n) in wn or wn in _norm_name(n))]
     return hits[0] if hits else None

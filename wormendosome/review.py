@@ -127,8 +127,30 @@ class ThresholdReview:
         head.pack(fill="x")
         ttk.Label(head, text=f"Image {index + 1}{of_total}:  {self.name}",
                   font=("", 12, "bold")).pack(side="left")
-        ttk.Label(head, text="   1. region   2. puncta   3. Accept",
+        ttk.Label(head, text="   0. view   1. region   2. puncta   3. Accept",
                   foreground="#555").pack(side="left")
+
+        # ---------------- view: centre on the cell, zoom, brightness ---------------- #
+        # set once, then kept for the following images (and runs) until changed
+        self.H, self.W = prep["gfp"].shape[:2]
+        prev = self.session.get("view")
+        self.first_view = not (prev and prev.get("set"))
+        vw = ttk.Frame(win, padding=(10, 6, 10, 0))
+        vw.pack(fill="x")
+        ttk.Label(vw, text="0. View:", font=("", 11, "bold")).pack(side="left")
+        ttk.Button(vw, text="−", width=2, command=lambda: self._zoom_by(1 / 1.5)).pack(side="left", padx=(6, 0))
+        self.zoom_txt = tk.StringVar(value="whole image")
+        ttk.Label(vw, textvariable=self.zoom_txt, width=11, anchor="center").pack(side="left")
+        ttk.Button(vw, text="+", width=2, command=lambda: self._zoom_by(1.5)).pack(side="left")
+        ttk.Button(vw, text="Whole image", command=lambda: self._apply_view(1.0, self.W / 2, self.H / 2)
+                   ).pack(side="left", padx=6)
+        ttk.Label(vw, text="   puncta brightness: dimmer").pack(side="left")
+        self.bright = tk.DoubleVar(value=float(prev.get("bright", 5.0)) if prev else 5.0)
+        ttk.Scale(vw, from_=7, to=0, variable=self.bright, orient="horizontal", length=140,
+                  command=lambda v: self._brightness()).pack(side="left", padx=4)
+        ttk.Label(vw, text="brighter").pack(side="left")
+        self.viewset_btn = ttk.Button(vw, text="View set → draw the outline", command=self._view_set)
+        self.viewset_btn.pack(side="left", padx=12)
 
         # ---------------- region controls ---------------- #
         reg = ttk.Frame(win, padding=(10, 6, 10, 0))
@@ -144,9 +166,9 @@ class ThresholdReview:
                             value="threshold", command=self._mode_changed).pack(side="left")
         ttk.Separator(reg, orient="vertical").pack(side="left", fill="y", padx=10)
         ttk.Label(reg, text="Pen:").pack(side="left")
-        self.tool = tk.StringVar(value="draw" if start_mode == "drawn" else "off")
-        for val, lab in (("draw", "Draw"), ("add", "Add"), ("erase", "Erase"),
-                         ("off", "Off")):
+        self.tool = tk.StringVar(value="centre")
+        for val, lab in (("centre", "Centre"), ("draw", "Draw"), ("add", "Add"),
+                         ("erase", "Erase"), ("off", "Off")):
             ttk.Radiobutton(reg, text=lab, variable=self.tool, value=val,
                             command=self._tool_changed).pack(side="left", padx=3)
         ttk.Button(reg, text="Clear drawing", command=self._clear).pack(side="left", padx=8)
@@ -165,8 +187,10 @@ class ThresholdReview:
         self.ax1.set_title(prep.get("left_title", "Autofluorescence (smoothed)"), fontsize=10)
         self.g_lo = float(np.percentile(self.gfp, 1))
         self.g_pcts = np.percentile(self.gfp, [90, 95, 98, 99, 99.5, 99.8, 99.95, 100])
+        b0 = int(round(self.bright.get()))
         self.gfp_im = self.ax2.imshow(self.gfp, cmap="gray", vmin=self.g_lo,
-                                      vmax=float(self.g_pcts[5]), interpolation="nearest")
+                                      vmax=float(self.g_pcts[min(max(b0, 0), 7)]),
+                                      interpolation="nearest")
         self.stroke_im = self.ax2.imshow(np.zeros(self.gfp.shape + (4,), np.float32),
                                          interpolation="nearest")
         self.showprob_var = tk.BooleanVar(value=False)
@@ -176,11 +200,6 @@ class ThresholdReview:
         tb = ttk.Frame(win)
         tb.pack(fill="x", padx=10)
         # display controls first, so the toolbar cannot squeeze them out
-        ttk.Label(tb, text="dimmer").pack(side="right", padx=2)
-        self.bright = tk.DoubleVar(value=5.0)
-        ttk.Scale(tb, from_=0, to=7, variable=self.bright, orient="horizontal", length=120,
-                  command=lambda v: self._brightness()).pack(side="right")
-        ttk.Label(tb, text=f"{self.sig_name} display: brighter").pack(side="right", padx=(12, 2))
         self.fill_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(tb, text="Highlight puncta", variable=self.fill_var,
                         command=self._schedule).pack(side="right", padx=(12, 0))
@@ -197,6 +216,14 @@ class ThresholdReview:
         self.canvas.mpl_connect("button_press_event", self._paint_press)
         self.canvas.mpl_connect("motion_notify_event", self._paint_move)
         self.canvas.mpl_connect("button_release_event", self._paint_release)
+        self.canvas.mpl_connect("scroll_event", self._scroll)
+        self._applying_view = False
+        self.ax1.callbacks.connect("xlim_changed", self._view_changed)
+        self.ax1.callbacks.connect("ylim_changed", self._view_changed)
+        for k in ("<plus>", "<equal>", "<KP_Add>"):
+            win.bind(k, lambda e: self._zoom_by(1.5))
+        for k in ("<minus>", "<KP_Subtract>"):
+            win.bind(k, lambda e: self._zoom_by(1 / 1.5))
 
         cw = self.canvas.get_tk_widget()
         bar = ttk.Frame(win, padding=(10, 8))
@@ -297,8 +324,12 @@ class ThresholdReview:
 
         self._mode_changed(redraw=False)
         self._method_changed(redraw=False)
+        self.tool.set("centre")
         self._tool_changed()
         self._redraw()
+        if prev:                                  # the zoom and place of the last image
+            c = prev.get("centre", (0.5, 0.5))
+            self._apply_view(float(prev.get("zoom", 1.0)), c[0] * self.W, c[1] * self.H)
         # fit the screen: the figure shrinks with the window
         sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
         w, h = min(1150, sw - 60), min(940, sh - 90)
@@ -377,7 +408,14 @@ class ThresholdReview:
                 self.toolbar.zoom()
             else:
                 self.toolbar.pan()
-        notes = {"draw": "drag on the GFP image to outline the region (replaces any drawing)",
+        z = self.session.get("view", {}).get("zoom", 1.0)
+        notes = {"centre": ("click the cell of interest to centre and zoom in; adjust zoom (+ / −, "
+                            "mouse wheel) and brightness, then 'View set'. Kept for the next images."
+                            if self.first_view else
+                            f"click the cell of interest to centre it (zoom ×{z:.1f} and "
+                            f"brightness kept from the last image), then draw - or press "
+                            f"'View set' if it is already centred"),
+                 "draw": "drag on the GFP image to outline the region (replaces any drawing)",
                  "add": "drag to add an area to the region",
                  "erase": "drag to cut an area out of the region",
                  "puncta": "paint over a few GFP puncta (green); include dim ones you want "
@@ -419,13 +457,86 @@ class ThresholdReview:
             return
         i = int(round(self.bright.get()))
         self.gfp_im.set_clim(self.g_lo, float(self.g_pcts[min(max(i, 0), 7)]))
+        self.session.setdefault("view", {})["bright"] = float(self.bright.get())
         self.canvas.draw_idle()
+
+    # ---------------- view: zoom and centre ---------------- #
+    def _apply_view(self, zoom, cx, cy):
+        """Show the image at ``zoom`` (1 = whole image) centred on (cx, cy) pixels."""
+        zoom = float(min(max(zoom, 1.0), 40.0))
+        w, h = self.W / zoom, self.H / zoom
+        cx = min(max(cx, w / 2 - 0.5), self.W - 0.5 - w / 2)
+        cy = min(max(cy, h / 2 - 0.5), self.H - 0.5 - h / 2)
+        self._applying_view = True
+        try:
+            self.ax1.set_xlim(cx - w / 2, cx + w / 2)
+            self.ax1.set_ylim(cy + h / 2, cy - h / 2)          # image rows run downwards
+        finally:
+            self._applying_view = False
+        self._store_view()
+        self.canvas.draw_idle()
+
+    def _store_view(self):
+        x0, x1 = self.ax1.get_xlim()
+        y0, y1 = self.ax1.get_ylim()
+        w = abs(x1 - x0)
+        zoom = max(self.W / w, 1.0) if w else 1.0
+        v = self.session.setdefault("view", {})
+        v.update(zoom=zoom, centre=(((x0 + x1) / 2 + 0.5) / self.W, ((y0 + y1) / 2 + 0.5) / self.H),
+                 bright=float(self.bright.get()))
+        self.zoom_txt.set("whole image" if zoom < 1.05 else f"zoom ×{zoom:.1f}")
+
+    def _view_changed(self, ax):
+        """Zoom or pan with the toolbar (magnifier, hand) is kept too."""
+        if not self._applying_view:
+            self._store_view()
+
+    def _zoom_by(self, f):
+        x0, x1 = self.ax1.get_xlim()
+        y0, y1 = self.ax1.get_ylim()
+        z = self.session.get("view", {}).get("zoom", 1.0)
+        self._apply_view(z * f, (x0 + x1) / 2, (y0 + y1) / 2)
+
+    def _scroll(self, ev):
+        """Mouse wheel: zoom about the pointer."""
+        if ev.inaxes not in (self.ax1, self.ax2) or ev.xdata is None:
+            return
+        f = 1.25 if ev.button == "up" else 1 / 1.25
+        x0, x1 = self.ax1.get_xlim()
+        y0, y1 = self.ax1.get_ylim()
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        z = self.session.get("view", {}).get("zoom", 1.0)
+        nz = min(max(z * f, 1.0), 40.0)
+        k = z / nz                                  # keep the point under the pointer still
+        self._apply_view(nz, ev.xdata + (cx - ev.xdata) * k, ev.ydata + (cy - ev.ydata) * k)
+
+    def _view_set(self):
+        """The view is chosen: keep it for the next images, and start the outline."""
+        self.session.setdefault("view", {})["set"] = True
+        self._store_view()
+        self.first_view = False
+        if self.mode.get() == "drawn":
+            self.tool.set("add" if self.drawn.any() else "draw")
+        elif self.method.get() == "classifier":
+            self.tool.set("puncta")
+        else:
+            self.tool.set("off")
+        self._tool_changed()
 
     # ---------------- painting classifier strokes ---------------- #
     def _paint_value(self):
         return {"puncta": 2, "bg": 1}.get(self.tool.get(), 0)
 
     def _paint_press(self, ev):
+        if (self.tool.get() == "centre" and ev.button == 1 and not self.toolbar.mode
+                and ev.inaxes in (self.ax1, self.ax2) and ev.xdata is not None):
+            z = self.session.get("view", {}).get("zoom", 1.0)
+            if z < 1.05:
+                z = 3.0                            # first click on a whole image: zoom in
+            self._apply_view(z, ev.xdata, ev.ydata)
+            if not self.first_view:                # zoom already chosen: on to drawing
+                self._view_set()
+            return
         if (self._paint_value() and ev.inaxes is self.ax2 and ev.button == 1
                 and not self.toolbar.mode and ev.xdata is not None):
             self._painting = True
