@@ -1,8 +1,8 @@
-"""Load IntestinalGFP ``per_animal.csv`` files into one table.
+"""Load ``per_animal.csv`` result tables into one table.
 
 Each row is one animal (one image).  The condition comes from the file's own
 ``condition`` column; where that is blank it falls back to the name of the folder the
-CSV sits in, so two separate runs (e.g. ``test_wt/`` and ``test_hd30/``) combine
+CSV sits in, so two separate runs (e.g. ``wild_type/`` and ``mutant/``) combine
 without editing.
 """
 
@@ -15,29 +15,36 @@ from dataclasses import dataclass, field
 
 # Friendly names for the columns people usually plot, in menu order.
 KEY_METRICS = [
-    ("gfp_mean_in", "GFP abundance (mean unmixed GFP in intestine, a.u.)"),
-    ("gfp_integrated_in", "Integrated GFP in intestine (a.u.)"),
-    ("gfp_p95_in", "GFP 95th percentile in intestine (a.u.)"),
+    # wormendosomeAPP, in the order they are shown
     ("puncta_per_100um2", "Puncta per 100 µm²"),
     ("n_puncta", "Number of puncta"),
     ("puncta_intensity_median", "Punctum intensity (median, a.u.)"),
     ("puncta_area_um2_median", "Punctum area (median, µm²)"),
-    ("punctate_fraction_of_gfp", "Fraction of GFP in puncta"),
+    ("punctate_fraction_of_signal", "Fraction of signal in puncta"),
+    ("signal_mean_in", "Signal (mean in outline, a.u.)"),
+    ("signal_integrated_in", "Integrated signal in outline (a.u.)"),
+    ("signal_p95_in", "Signal 95th percentile in outline (a.u.)"),
+    ("signal_mean_out", "Signal outside the outline (mean, a.u.)"),
+    ("roi_area_um2", "Outline area (µm²)"),
+    ("roi_area_fraction", "Outline area (fraction of the image)"),
+    ("shape_structure_area_um2", "Segmented structure area (µm²)"),
+    ("shape_skeleton_length_um", "Skeleton length (µm)"),
+    ("shape_n_branches", "Branches (count)"),
+    ("shape_n_junctions", "Junctions (count)"),
     ("shape_mean_branch_length_um", "Mean branch length (µm)"),
     ("shape_tubule_length_per_area", "Tubule length per area (µm/µm²)"),
     ("shape_junctions_per_um", "Junctions per µm"),
     ("shape_tubularity_index", "Tubularity index"),
-    ("roi_area_um2", "Intestine ROI area (µm²)"),
+    ("signal_mean_in_incl_granules", "Signal incl. gut granules (mean, a.u.)"),
+    ("granule_area_fraction", "Gut granule fraction of outline"),
+    # IntestinalGFP results, if such a table is loaded
+    ("gfp_mean_in", "GFP abundance (mean unmixed GFP in intestine, a.u.)"),
+    ("gfp_integrated_in", "Integrated GFP in intestine (a.u.)"),
+    ("gfp_p95_in", "GFP 95th percentile in intestine (a.u.)"),
+    ("punctate_fraction_of_gfp", "Fraction of GFP in puncta"),
     ("af_mean_in", "Autofluorescence (mean in intestine, a.u.)"),
     ("autofluor_removed_fraction", "Fraction of signal removed as autofluorescence"),
     ("residual_fraction_in_roi", "Unmixing residual fraction"),
-    # wormendosomeAPP
-    ("signal_mean_in", "Signal (mean in outline, a.u.)"),
-    ("signal_integrated_in", "Integrated signal in outline (a.u.)"),
-    ("signal_p95_in", "Signal 95th percentile in outline (a.u.)"),
-    ("punctate_fraction_of_signal", "Fraction of signal in puncta"),
-    ("signal_mean_in_incl_granules", "Signal incl. gut granules (mean, a.u.)"),
-    ("granule_area_fraction", "Gut granule fraction of outline"),
 ]
 LABELS = dict(KEY_METRICS)
 
@@ -61,7 +68,7 @@ NOT_METRICS = {"file", "path", "condition", "residual_flag", "acquisition_mismat
                "channel", "dapi_channel", "z_step_um", "n_z", "z_projection",
                "camera_background", "deconvolution", "decon_iterations", "decon_noise", "decon_device",
                "psf_sa_waves", "psf_fwhm_lateral_nm", "psf_fwhm_axial_nm",
-               "granule_objects_dropped"}
+               "granule_objects_dropped", "image_stem"}
 
 
 def label_for(metric: str) -> str:
@@ -90,6 +97,17 @@ class Animal:
         return self.residual_high or bool(self.settings_mismatch)
 
 
+def _from_other_app(path: str) -> bool:
+    """True for a per_animal.csv written by IntestinalGFP (its measures are named
+    gfp_*, this app's signal_*); mixing the two would compare unlike measurements."""
+    try:
+        with open(path, newline="", encoding="utf-8-sig") as fh:
+            head = next(csv.reader(fh), [])
+    except OSError:
+        return False
+    return "gfp_mean_in" in head and "signal_mean_in" not in head
+
+
 @dataclass
 class Dataset:
     animals: list = field(default_factory=list)
@@ -97,6 +115,7 @@ class Dataset:
     order: list = field(default_factory=list)        # condition display order
     renames: dict = field(default_factory=dict)      # original -> shown name
     hidden: set = field(default_factory=set)         # original names left out
+    other_app: list = field(default_factory=list)    # tables of another app, not read
 
     # ---- loading ---------------------------------------------------------
     def add_path(self, path: str) -> list:
@@ -109,7 +128,11 @@ class Dataset:
             for root, _dirs, files in os.walk(path):
                 for fn in files:
                     if fn.lower() == "per_animal.csv":
-                        found.append(os.path.join(root, fn))
+                        fp = os.path.join(root, fn)
+                        if _from_other_app(fp):     # e.g. an IntestinalGFP run lying in
+                            self.other_app.append(fp)   # a subfolder
+                        else:
+                            found.append(fp)
             found.sort()
         elif os.path.isfile(path):
             found = [path]
@@ -151,6 +174,8 @@ class Dataset:
             for k, v in a.values.items():
                 if v == v:
                     have.add(k)
+        if "granule_area_fraction" not in have:     # no DAPI channel: the same as signal
+            have.discard("signal_mean_in_incl_granules")
         keys = [k for k, _ in KEY_METRICS if k in have]
         rest = sorted(have - set(keys))
         return keys + rest
