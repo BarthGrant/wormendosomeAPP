@@ -73,7 +73,9 @@ def run_selftest() -> int:
             "wormendosome.review", "wormendosome.classifier", "wormendosome.report",
             "wormendosome.presets", "gfpstats", "gfpstats.data", "gfpstats.stats",
             "gfpstats.plot", "gfpstats.statsapp", "sklearn", "sklearn.ensemble", "joblib",
-            "wormendosome.accel", "wormendosome.params", "wormendosome.figures"]
+            "wormendosome.accel", "wormendosome.params", "wormendosome.figures",
+            "wormendosome.checks", "wormendosome.autooutline", "wormendosome.methods",
+            "wormendosome.update"]
     ok = 0
     for m in mods:
         try:
@@ -87,6 +89,11 @@ def run_selftest() -> int:
         print("  tkinter               available")
     except Exception as exc:
         print(f"  tkinter               NOT available ({exc}); the window will not open")
+    try:
+        import tkinterdnd2  # noqa: F401
+        print("  drag and drop         available")
+    except Exception as exc:
+        print(f"  drag and drop         not available ({exc}); use Add files / Add folder")
     if failures:
         for f in failures:
             print("FAIL", f)
@@ -208,7 +215,31 @@ def run_selftest() -> int:
                             f"{r['granule_area_fraction']}")
         from wormendosome.report import write_report
         from wormendosome.presets import save_preset, load_preset
-        rp = write_report(td, [r], [""], "theoretical", p, [], [])
+        from wormendosome.methods import methods_text
+        mt = methods_text(p, [r], "theoretical")
+        if "Richardson-Lucy" not in mt or "version" not in mt:
+            failures.append("methods text incomplete")
+        rp = write_report(td, [r], [""], "theoretical", p, [], [], methods=mt)
+        # checks: a red channel with GFP optics is caught; quality flags are computed
+        from wormendosome.checks import optics_mismatch
+        if not optics_mismatch("L_Confoc_Red", 519) or optics_mismatch("L_Confoc_GFP", 519):
+            failures.append("channel / optics check wrong")
+        if "qc_flags" not in r:
+            failures.append("quality flags missing from the results")
+        # automatic outline of a bright blob with a thin process
+        from wormendosome.autooutline import auto_outline
+        yy, xx = np.mgrid[:200, :200]
+        cell = 400.0 * np.exp(-(((yy - 100) / 14.0) ** 2 + ((xx - 90) / 22.0) ** 2))
+        cell[98:101, 100:200] += 150.0                          # a neurite
+        cell += np.random.default_rng(1).normal(100, 4, cell.shape)
+        am, _seed = auto_outline(cell, 0.11)
+        if not (am[100, 90] and not am[99, 190]):
+            failures.append("automatic outline did not find the cell body")
+        from wormendosome.update import newer_than
+        if not (newer_than("1.2.2", "1.3.0") and not newer_than("1.3.0", "1.2.10")):
+            failures.append("version comparison wrong")
+        print(f"  checks & outline      channel/optics check, quality flags, automatic outline "
+              f"({am.sum()} px), methods text ok")
         save_preset(os.path.join(td, "s.json"), Params(puncta_k_sigma=3.3))
         if load_preset(os.path.join(td, "s.json"))[0]["puncta_k_sigma"] != 3.3:
             failures.append("settings file did not round-trip")
@@ -353,6 +384,75 @@ def main_cli(argv=None) -> int:
 # --------------------------------------------------------------------------- #
 # the window
 
+def _is_number(v) -> bool:
+    try:
+        float(v)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+class Tip:
+    """A short explanation that appears when the pointer rests on a widget."""
+
+    def __init__(self, widget, text: str, delay: int = 450):
+        self.w, self.text, self.delay = widget, text, delay
+        self.top, self.job = None, None
+        widget.bind("<Enter>", self._enter, add="+")
+        widget.bind("<Leave>", self._leave, add="+")
+        widget.bind("<ButtonPress>", self._leave, add="+")
+
+    def _enter(self, _e=None):
+        self.job = self.w.after(self.delay, self._show)
+
+    def _leave(self, _e=None):
+        if self.job:
+            self.w.after_cancel(self.job)
+            self.job = None
+        if self.top is not None:
+            self.top.destroy()
+            self.top = None
+
+    def _show(self):
+        import tkinter as tk
+        if self.top is not None:
+            return
+        x = self.w.winfo_rootx() + 12
+        y = self.w.winfo_rooty() + self.w.winfo_height() + 6
+        self.top = t = tk.Toplevel(self.w)
+        t.wm_overrideredirect(True)
+        t.wm_geometry(f"+{x}+{y}")
+        tk.Label(t, text=self.text, justify="left", wraplength=380, background="#ffffe6",
+                 foreground="#222", relief="solid", borderwidth=1, padx=7, pady=5).pack()
+
+
+TIPS = {
+    "pixel_size_um": "Used only for stacks whose files do not record the pixel size "
+                     "(MetaMorph files normally do). 0 = must be in the file.",
+    "z_step_um": "Used only for stacks whose files do not record the z step. 0 = must be in "
+                 "the file.",
+    "na": "Numerical aperture of the objective (1.46 for the 100x oil objective).",
+    "n_immersion": "Refractive index of the immersion medium (1.515 for oil).",
+    "ex_nm": "Excitation wavelength (nm): shapes the spinning-disk PSF.",
+    "em_nm": "Centre of the emission filter (nm): GFP 519, red 595.",
+    "pinhole_um": "Spinning-disk pinhole diameter (60 µm on the X-Light V2).",
+    "magnification": "Objective magnification: sets the pinhole size as seen in the sample.",
+    "crosstalk": "Pinhole leak: share of light that reaches the camera through neighbouring "
+                 "pinholes (out-of-focus haze a spinning disk does not block). 0.5 suits the "
+                 "X-Light V2; lower it if deconvolved images look over-sharpened.",
+    "decon_iterations": "Richardson-Lucy iterations. More sharpens further but amplifies "
+                        "noise; 30-50 suits most stacks.",
+    "puncta_k_sigma": "Threshold for puncta, in robust standard deviations above the median "
+                      "of the outlined area (threshold k·SD = median + k × SD). Higher = only "
+                      "brighter puncta. It can be adjusted on each image while outlining.",
+    "puncta_min_area_um2": "Objects smaller than this area (µm²) are not counted as puncta.",
+    "background_radius_um": "Subtract local background (rolling radius in µm) before finding "
+                            "puncta. 0 = off. Use a radius larger than the biggest punctum.",
+    "auto_outline_width_um": "For the automatic outline: parts of the cell thinner than this "
+                             "(neurites, single puncta) are left out of the cell body.",
+}
+
+
 class App:
     def __init__(self, root):
         import tkinter as tk
@@ -375,94 +475,135 @@ class App:
         self._loading = True                  # no auto-save while the window is built
         self._save_job = None
         self._cur_unit = 0
+        self._n_bad = 0
         d = Params().to_dict()
         d.update({k: v for k, v in self.settings.get("params", {}).items() if k in d})
-        self.vars = {}
-        pad = dict(padx=6, pady=3)
-        frm = ttk.Frame(root, padding=10)
-        frm.pack(fill="both", expand=True)
-        frm.columnconfigure(1, weight=1)
-        bold = ("", 11, "bold")
+        self.vars, self.entries = {}, {}
+        st = ttk.Style()
+        st.configure("Bad.TEntry", foreground="#b00020")
+        st.configure("Run.TButton", font=("", 13, "bold"), padding=(14, 6))
+        st.configure("Step.TLabelframe.Label", font=("", 12, "bold"))
+        st.configure("Warn.TLabel", foreground="#b00020")
+        self._menus()
 
-        # ---- stacks: one row per image, checked before anything runs ----
-        r = 0
-        ttk.Label(frm, text="Stacks", font=bold).grid(row=r, column=0, sticky="nw", **pad)
-        fl = ttk.Frame(frm)
-        fl.grid(row=r, column=1, columnspan=2, sticky="nsew", **pad)
-        fl.columnconfigure(0, weight=1)
+        # ---- a newer version (shown only when there is one) ----
+        self.update_bar = ttk.Frame(root, padding=(10, 6))
+        outer = ttk.Frame(root, padding=(10, 6, 10, 10))
+        outer.pack(fill="both", expand=True)
+        self.outer = outer
+        outer.columnconfigure(0, weight=1)
+
+        def step(row, title):
+            f = ttk.LabelFrame(outer, text=title, style="Step.TLabelframe", padding=(8, 4))
+            f.grid(row=row, column=0, sticky="nsew", pady=(0, 6))
+            f.columnconfigure(0, weight=1)
+            return f
+
+        # ================= 1. stacks ================= #
+        s1 = step(0, "1  Add stacks and set conditions")
         cols = [("cond", "Condition", 150), ("image", "Image", 230), ("chan", "Channels", 190),
                 ("nz", "Slices", 50), ("px", "Pixel µm", 70), ("dz", "z step µm", 70),
                 ("status", "Check", 330)]
-        self.table = ttk.Treeview(fl, columns=[c for c, _, _ in cols], show="headings",
-                                  height=8, selectmode="extended")
+        tf = ttk.Frame(s1)
+        tf.grid(row=0, column=0, sticky="nsew")
+        tf.columnconfigure(0, weight=1)
+        self.table = ttk.Treeview(tf, columns=[c for c, _, _ in cols], show="headings",
+                                  height=7, selectmode="extended")
         for c, lab, w in cols:
             self.table.heading(c, text=lab)
             self.table.column(c, width=w, stretch=(c in ("image", "status")),
                               anchor="center" if c in ("nz", "px", "dz") else "w")
         self.table.tag_configure("bad", foreground="#b00020")
         self.table.tag_configure("note", foreground="#8a5a00")
-        sb = ttk.Scrollbar(fl, orient="vertical", command=self.table.yview)
+        sb = ttk.Scrollbar(tf, orient="vertical", command=self.table.yview)
         self.table.configure(yscrollcommand=sb.set)
         self.table.grid(row=0, column=0, sticky="ew")
         sb.grid(row=0, column=1, sticky="ns")
         self.table.bind("<Double-1>", lambda e: self.set_condition())
-        bb = ttk.Frame(fl)
+        bb = ttk.Frame(s1)
         bb.grid(row=1, column=0, sticky="w", pady=(4, 0))
         ttk.Button(bb, text="Add files...", command=self.add_files).pack(side="left")
         ttk.Button(bb, text="Add folder...", command=self.add_folder).pack(side="left", padx=4)
         ttk.Button(bb, text="Remove", command=self.remove_files).pack(side="left", padx=4)
         ttk.Button(bb, text="Clear", command=self.clear_files).pack(side="left")
-        ttk.Label(bb, text="   conditions from").pack(side="left")
+        ttk.Label(bb, text="     conditions from").pack(side="left")
         self.cond_var = tk.StringVar(value=self.settings.get("conditions", "folder"))
         cb = ttk.Combobox(bb, textvariable=self.cond_var, state="readonly", width=8,
                           values=["folder", "prefix", "none"])
         cb.pack(side="left", padx=4)
         cb.bind("<<ComboboxSelected>>", lambda e: self._fill_table())
+        Tip(cb, "folder: each stack's condition is the name of its folder (e.g. WT_untreated)\n"
+                "prefix: the part of the file name before the last - or _ (WT-3 -> WT)\n"
+                "none: set conditions yourself with 'Set condition...'")
         ttk.Button(bb, text="Set condition...", command=self.set_condition).pack(side="left", padx=4)
         ttk.Button(bb, text="Find missing stacks...", command=self.find_missing).pack(side="left", padx=4)
-        self.summary_lbl = ttk.Label(fl, text="", foreground="#555")
+        self.summary_lbl = ttk.Label(s1, text="", foreground="#555")
         self.summary_lbl.grid(row=2, column=0, sticky="w", pady=(2, 0))
+        self._dnd_ok = self._enable_drop()
 
-        # ---- channels and calibration ----
-        r += 1
-        ch = ttk.Frame(frm)
-        ch.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
-        ttk.Label(ch, text="Channels", font=bold).pack(side="left")
-        ttk.Label(ch, text="  analyse").pack(side="left")
+        # ================= 2. channel and microscope ================= #
+        s2 = step(1, "2  Channel and microscope")
+        pr = ttk.Frame(s2)
+        pr.grid(row=0, column=0, sticky="w")
+        ttk.Label(pr, text="Experiment preset").pack(side="left")
+        self.preset_var = tk.StringVar(value="")
+        self.preset_combo = ttk.Combobox(pr, textvariable=self.preset_var, state="readonly",
+                                         width=30)
+        self.preset_combo.pack(side="left", padx=6)
+        self.preset_combo.bind("<<ComboboxSelected>>", lambda e: self._preset_chosen())
+        Tip(self.preset_combo, "A named set of every setting (channel, microscope, "
+                               "deconvolution, puncta) for one kind of experiment, e.g. "
+                               "'RAB-7 intestine' or 'FIRE-pHLy ALM'. Choose one to set them all.")
+        ttk.Button(pr, text="Save as preset...", command=self._preset_save).pack(side="left", padx=2)
+        ttk.Button(pr, text="Delete", command=self._preset_delete).pack(side="left", padx=2)
+        ttk.Button(pr, text="Export...", command=self.save_preset).pack(side="left", padx=(12, 2))
+        ttk.Button(pr, text="Import...", command=self.load_preset).pack(side="left", padx=2)
+        self._refresh_presets()
+
+        ch = ttk.Frame(s2)
+        ch.grid(row=1, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(ch, text="Analyse channel").pack(side="left")
         self.sig_var = tk.StringVar(value=d["signal_channel"])
-        self.sig_combo = ttk.Combobox(ch, textvariable=self.sig_var, width=14)
+        self.sig_combo = ttk.Combobox(ch, textvariable=self.sig_var, width=16)
         self.sig_combo.pack(side="left", padx=4)
-        ttk.Label(ch, text="  DAPI (gut granules, optional)").pack(side="left")
+        ttk.Label(ch, text="   DAPI (gut granules, optional)").pack(side="left")
         self.dapi_var = tk.StringVar(value=d["dapi_channel"] or "(none)")
         self.dapi_combo = ttk.Combobox(ch, textvariable=self.dapi_var, width=14)
         self.dapi_combo.pack(side="left", padx=4)
-        ttk.Label(ch, text="   if not in the file:  pixel µm").pack(side="left")
+        Tip(self.dapi_combo, "Intestine only: autofluorescent gut granules seen in the DAPI "
+                             "channel are left out of the measured area.")
+        lab = ttk.Label(ch, text="   if not in the file:  pixel µm")
+        lab.pack(side="left")
         self._entry(ch, "pixel_size_um", d, 6)
         ttk.Label(ch, text="z step µm").pack(side="left")
         self._entry(ch, "z_step_um", d, 6)
 
-        # ---- microscope and deconvolution (details under Advanced) ----
-        r += 1
-        mc = ttk.Frame(frm)
-        mc.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
-        ttk.Label(mc, text="Microscope", font=bold).pack(side="left")
+        mc = ttk.Frame(s2)
+        mc.grid(row=2, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(mc, text="Microscope").pack(side="left")
         self.CUSTOM = "custom (see Advanced)"
         self.micro_var = tk.StringVar()
         self.micro_combo = ttk.Combobox(mc, textvariable=self.micro_var, state="readonly", width=52,
                                         values=list(MICROSCOPES) + [self.CUSTOM])
         self.micro_combo.pack(side="left", padx=6)
         self.micro_combo.bind("<<ComboboxSelected>>", lambda e: self._microscope_chosen())
-        self.adv_open = tk.BooleanVar(value=bool(self.settings.get("advanced_open", False)))
-        self.adv_btn = ttk.Button(mc, text="", command=self._toggle_advanced)
-        self.adv_btn.pack(side="left", padx=8)
+        Tip(self.micro_combo, "Sets the optics used to model the point-spread function for "
+                              "deconvolution. It must match the channel analysed (GFP or red).")
+        self.mismatch = ttk.Frame(s2)
+        self.mismatch_lbl = ttk.Label(self.mismatch, text="", style="Warn.TLabel", wraplength=760)
+        self.mismatch_lbl.pack(side="left")
+        self.mismatch_btn = ttk.Button(self.mismatch, text="", command=self._fix_optics)
+        self.mismatch_btn.pack(side="left", padx=8)
+        self._mismatch_row = 3
 
-        r += 1
-        dc = ttk.Frame(frm)
-        dc.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
-        ttk.Label(dc, text="Deconvolution", font=bold).pack(side="left")
+        # ================= 3. analysis ================= #
+        s3 = step(2, "3  Analysis")
+        dc = ttk.Frame(s3)
+        dc.grid(row=0, column=0, sticky="w")
+        ttk.Label(dc, text="Deconvolution").pack(side="left")
         self.decon_var = tk.BooleanVar(value=d["deconvolve"])
         ttk.Checkbutton(dc, text="on", variable=self.decon_var).pack(side="left", padx=4)
-        ttk.Label(dc, text=" PSF").pack(side="left")
+        ttk.Label(dc, text="  PSF").pack(side="left")
         self.PSF_CHOICES = [("session", "session PSF (file)"),
                             ("theoretical", "theoretical (from optics)"),
                             ("blind", "blind, each stack")]
@@ -470,6 +611,10 @@ class App:
         self.psf_combo = ttk.Combobox(dc, textvariable=self.psfmode_var, state="readonly",
                                       width=22, values=[l for _, l in self.PSF_CHOICES])
         self.psf_combo.pack(side="left", padx=4)
+        Tip(self.psf_combo, "session PSF: one PSF for the whole imaging session (from beads or "
+                            "a representative stack) - best for comparing conditions.\n"
+                            "theoretical: computed from the microscope optics.\n"
+                            "blind: estimated from each stack's own puncta.")
         keys = [k for k, _ in self.PSF_CHOICES]
         self.psf_combo.current(keys.index(d["psf_mode"]) if d["psf_mode"] in keys else 0)
         self.psf_file = d["psf_file"] if d["psf_file"] and os.path.exists(d["psf_file"]) else ""
@@ -477,21 +622,49 @@ class App:
         ttk.Button(dc, text="Make session PSF...", command=self.make_psf).pack(side="left", padx=2)
         self.gpu_var = tk.BooleanVar(value=d.get("gpu", "auto") != "cpu")
         ttk.Checkbutton(dc, text="use GPU if available", variable=self.gpu_var).pack(side="left", padx=8)
-        r += 1
-        self.psf_lbl = ttk.Label(frm, text="", foreground="#555")
-        self.psf_lbl.grid(row=r, column=1, columnspan=2, sticky="w", padx=6)
+        self.psf_lbl = ttk.Label(s3, text="", foreground="#555")
+        self.psf_lbl.grid(row=1, column=0, sticky="w")
         self._update_psf_label()
         self.psf_combo.bind("<<ComboboxSelected>>", lambda e: (self._update_psf_label(),
                                                                 self._schedule_save()))
+        an = ttk.Frame(s3)
+        an.grid(row=2, column=0, sticky="w", pady=(4, 0))
+        ttk.Label(an, text="Measure on").pack(side="left")
+        self.Z_CHOICES = [("max", "maximum projection"), ("sum", "sum projection"),
+                          ("each", "each slice")]
+        self.z_var = tk.StringVar()
+        self.z_combo = ttk.Combobox(an, textvariable=self.z_var, state="readonly", width=18,
+                                    values=[l for _, l in self.Z_CHOICES])
+        self.z_combo.pack(side="left", padx=4)
+        zk = [k for k, _ in self.Z_CHOICES]
+        self.z_combo.current(zk.index(d["z_projection"]) if d["z_projection"] in zk else 0)
+        self.auto_var = tk.BooleanVar(value=bool(d.get("auto_outline", False)))
+        ao = ttk.Checkbutton(an, text="start each outline from an automatic outline of the cell "
+                                      "body (you check and correct it)", variable=self.auto_var)
+        ao.pack(side="left", padx=(16, 0))
+        Tip(ao, "Finds the cell body (e.g. an ALM neuron) and proposes its outline; you correct "
+                "it with Add / Erase or redraw it. Tested on ALM touch neurons (agreement with "
+                "hand outlines: Dice 0.87 median), not yet on intestine. Each image's results "
+                "record whether its outline was automatic.")
+        ex = ttk.Frame(s3)
+        ex.grid(row=3, column=0, sticky="w", pady=(4, 0))
+        ttk.Button(ex, text="Re-use outlines...", command=self.choose_recorded).pack(side="left")
+        self.rec_lbl = ttk.Label(ex, text="(from an earlier run's thresholds.csv)", foreground="#555")
+        self.rec_lbl.pack(side="left", padx=6)
+        ttk.Button(ex, text="Load classifier...", command=self.load_classifier).pack(side="left", padx=(16, 2))
+        self.clf_lbl = ttk.Label(ex, text="(or train one while outlining)", foreground="#555")
+        self.clf_lbl.pack(side="left", padx=4)
+        self.adv_open = tk.BooleanVar(value=False)
+        self.adv_btn = ttk.Button(ex, text="", command=self._toggle_advanced)
+        self.adv_btn.pack(side="left", padx=(24, 0))
 
-        # ---- advanced: optics and deconvolution details ----
-        r += 1
-        self.adv = ttk.LabelFrame(frm, text="Advanced", padding=6)
-        self.adv_row = r
+        # advanced: optics, deconvolution and puncta details
+        self.adv = ttk.Frame(s3, padding=(0, 6, 0, 0))
+        self.adv_row = 4
         op = ttk.Frame(self.adv)
         op.pack(anchor="w")
-        ttk.Label(op, text="Optics").pack(side="left")
-        for k, lab, w in (("na", "  NA", 5), ("n_immersion", "immersion n", 6),
+        ttk.Label(op, text="Optics", width=12).pack(side="left")
+        for k, lab, w in (("na", "NA", 5), ("n_immersion", "immersion n", 6),
                           ("ex_nm", "excitation nm", 5), ("em_nm", "emission nm", 5),
                           ("pinhole_um", "pinhole µm", 5), ("magnification", "magnification", 5),
                           ("crosstalk", "pinhole leak", 4)):
@@ -502,105 +675,436 @@ class App:
                      values=["spinning_disk", "widefield"]).pack(side="left", padx=4)
         dd = ttk.Frame(self.adv)
         dd.pack(anchor="w", pady=(4, 0))
-        ttk.Label(dd, text="Deconvolution  iterations").pack(side="left")
+        ttk.Label(dd, text="Deconvolution", width=12).pack(side="left")
+        ttk.Label(dd, text="iterations").pack(side="left")
         self._entry(dd, "decon_iterations", d, 4)
         ttk.Label(dd, text="noise").pack(side="left")
         self.noise_var = tk.StringVar(value=d["noise"])
-        ttk.Combobox(dd, textvariable=self.noise_var, state="readonly", width=7,
-                     values=["none", "low", "medium", "high"]).pack(side="left", padx=4)
+        nc = ttk.Combobox(dd, textvariable=self.noise_var, state="readonly", width=7,
+                          values=["none", "low", "medium", "high"])
+        nc.pack(side="left", padx=4)
+        Tip(nc, "Regularisation against noise during deconvolution. 'high' for dim, noisy "
+                "stacks; 'low' or 'none' for bright ones.")
         self.reuse_var = tk.BooleanVar(value=d.get("reuse_deconvolutions", True))
         ttk.Checkbutton(dd, text="re-use saved deconvolutions when nothing changed",
                         variable=self.reuse_var).pack(side="left", padx=8)
-
-        # ---- puncta ----
-        r += 1
-        an = ttk.Frame(frm)
-        an.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
-        ttk.Label(an, text="Puncta", font=bold).pack(side="left")
-        ttk.Label(an, text="  z-stacks").pack(side="left")
-        self.Z_CHOICES = [("max", "maximum projection"), ("sum", "sum projection"),
-                          ("each", "each slice")]
-        self.z_var = tk.StringVar()
-        self.z_combo = ttk.Combobox(an, textvariable=self.z_var, state="readonly", width=18,
-                                    values=[l for _, l in self.Z_CHOICES])
-        self.z_combo.pack(side="left", padx=4)
-        zk = [k for k, _ in self.Z_CHOICES]
-        self.z_combo.current(zk.index(d["z_projection"]) if d["z_projection"] in zk else 0)
-        for k, lab, w in (("puncta_k_sigma", "  threshold k·SD", 4),
+        pu = ttk.Frame(self.adv)
+        pu.pack(anchor="w", pady=(4, 0))
+        ttk.Label(pu, text="Puncta", width=12).pack(side="left")
+        for k, lab, w in (("puncta_k_sigma", "threshold k·SD", 4),
                           ("puncta_min_area_um2", "min area µm²", 6),
                           ("background_radius_um", "background radius µm", 4)):
-            ttk.Label(an, text=lab).pack(side="left")
-            self._entry(an, k, d, w)
+            ttk.Label(pu, text=lab).pack(side="left")
+            self._entry(pu, k, d, w)
         self.shape_var = tk.BooleanVar(value=d["shape_factors"])
-        ttk.Checkbutton(an, text="shape factors", variable=self.shape_var).pack(side="left", padx=6)
+        ttk.Checkbutton(pu, text="shape factors", variable=self.shape_var).pack(side="left", padx=6)
+        ol = ttk.Frame(self.adv)
+        ol.pack(anchor="w", pady=(4, 0))
+        ttk.Label(ol, text="Outline", width=12).pack(side="left")
+        ttk.Label(ol, text="automatic outline leaves out parts thinner than µm").pack(side="left")
+        self._entry(ol, "auto_outline_width_um", d, 4)
 
-        r += 1
-        ex = ttk.Frame(frm)
-        ex.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
-        ttk.Button(ex, text="Re-use outlines...", command=self.choose_recorded).pack(side="left")
-        self.rec_lbl = ttk.Label(ex, text="outlines are drawn for each image (a run that was "
-                                          "stopped continues where it left off)", foreground="#555")
-        self.rec_lbl.pack(side="left", padx=6)
-        ttk.Button(ex, text="Load classifier...", command=self.load_classifier).pack(side="left", padx=(16, 2))
-        self.clf_lbl = ttk.Label(ex, text="(or train one in the review window)", foreground="#555")
-        self.clf_lbl.pack(side="left", padx=4)
-
-        # ---- results ----
-        r += 1
-        ttk.Label(frm, text="Results go in", font=bold).grid(row=r, column=0, sticky="w", **pad)
+        # ================= 4. run ================= #
+        s4 = step(3, "4  Run")
+        s4.columnconfigure(1, weight=1)
+        ttk.Label(s4, text="Results go in").grid(row=0, column=0, sticky="w")
         self.out_var = tk.StringVar(value=self.settings.get("outdir", ""))
-        ttk.Entry(frm, textvariable=self.out_var).grid(row=r, column=1, sticky="ew", **pad)
-        ttk.Button(frm, text="Choose...", command=self.choose_out).grid(row=r, column=2, **pad)
-        r += 1
+        ttk.Entry(s4, textvariable=self.out_var).grid(row=0, column=1, sticky="ew", padx=6)
+        ttk.Button(s4, text="Choose...", command=self.choose_out).grid(row=0, column=2)
         self.newdir_var = tk.BooleanVar(value=self.settings.get("new_folder", True))
-        ttk.Checkbutton(frm, text="a new dated folder for each run, e.g. "
-                                  "wormendosome_results_2026-12-20 (recommended)",
-                        variable=self.newdir_var).grid(row=r, column=1, sticky="w", padx=6)
-
-        r += 1
-        bar = ttk.Frame(frm)
-        bar.grid(row=r, column=0, columnspan=3, sticky="ew", **pad)
-        self.run_btn = ttk.Button(bar, text="Run analysis", command=self.run)
+        ttk.Checkbutton(s4, text="a new dated folder for each run, e.g. "
+                                 "wormendosome_results_2026-12-20 (recommended)",
+                        variable=self.newdir_var).grid(row=1, column=1, sticky="w", padx=6)
+        rb = ttk.Frame(s4)
+        rb.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        self.run_btn = ttk.Button(rb, text="Run analysis", style="Run.TButton",
+                                  command=self.run, default="active")
         self.run_btn.pack(side="left")
-        ttk.Button(bar, text="Save settings...", command=self.save_preset).pack(side="left", padx=(10, 2))
-        ttk.Button(bar, text="Load settings...", command=self.load_preset).pack(side="left", padx=2)
-        self.report_btn = ttk.Button(bar, text="Open report", command=self.open_report,
-                                     state="normal" if self.last_report else "disabled")
-        self.report_btn.pack(side="left", padx=(16, 2))
-        ttk.Button(bar, text="Open in Stats", command=self.open_stats).pack(side="left", padx=2)
-        ttk.Button(bar, text="Make figure panels...", command=self.figure_panels).pack(side="left", padx=2)
-        self.prog = ttk.Progressbar(bar, mode="determinate", length=220)
+        self.ready_lbl = ttk.Label(rb, text="", wraplength=640, justify="left")
+        self.ready_lbl.pack(side="left", padx=12)
+        self.prog = ttk.Progressbar(rb, mode="determinate", length=200)
         self.prog.pack(side="right")
-        self.status_lbl = ttk.Label(bar, text="", foreground="#555")
+        self.status_lbl = ttk.Label(rb, text="", foreground="#555")
         self.status_lbl.pack(side="right", padx=8)
-        r += 1
-        self.log = tk.Text(frm, height=10, width=110, wrap="word")
-        self.log.grid(row=r, column=0, columnspan=3, sticky="nsew", **pad)
-        frm.rowconfigure(r, weight=1)
+
+        # ================= 5. results ================= #
+        s5 = step(4, "5  Results")
+        r5 = ttk.Frame(s5)
+        r5.grid(row=0, column=0, sticky="w")
+        self.report_btn = ttk.Button(r5, text="Open report", command=self.open_report,
+                                     state="normal" if self.last_report else "disabled")
+        self.report_btn.pack(side="left")
+        ttk.Button(r5, text="Open in Stats", command=self.open_stats).pack(side="left", padx=4)
+        ttk.Button(r5, text="Make figure panels...", command=self.figure_panels).pack(side="left", padx=4)
+        ttk.Button(r5, text="Show results folder",
+                   command=lambda: self.last_out and self._open_folder(self.last_out)
+                   ).pack(side="left", padx=4)
+        self.results_lbl = ttk.Label(r5, text=(f"last results: {self.last_out}" if self.last_out
+                                               else ""), foreground="#555")
+        self.results_lbl.pack(side="left", padx=10)
+
+        self.log = tk.Text(outer, height=7, width=110, wrap="word")
+        self.log.grid(row=5, column=0, sticky="nsew")
+        outer.rowconfigure(5, weight=1)
 
         # microscope preset shown for the current optics
         self._micro_busy = False
         self.micro_var.set(microscope_for(self._optics_values()) or self.CUSTOM)
-        self._show_advanced(self.adv_open.get() or self.micro_var.get() == self.CUSTOM)
+        self._show_advanced(self.micro_var.get() == self.CUSTOM)
         # keep settings, the table's checks and the preset in step with every change
         for k, v in self.vars.items():
             v.trace_add("write", lambda *a, k=k: self._var_changed(k))
         for v in (self.sig_var, self.dapi_var, self.mod_var, self.decon_var, self.noise_var,
                   self.gpu_var, self.reuse_var, self.z_var, self.shape_var, self.out_var,
-                  self.newdir_var, self.cond_var):
+                  self.newdir_var, self.cond_var, self.auto_var):
             v.trace_add("write", lambda *a: self._var_changed(""))
         self.sig_var.trace_add("write", lambda *a: self._channel_changed())
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._loading = False
-        self.say(f"{TITLE}. Add MetaMorph stacks (.nd files, .stk or .tif stacks, or "
-                 f"folders), check the table, then Run. All stacks are deconvolved first; "
-                 f"then you draw the outline of the tissue on each image.")
+        self._validate()
+        self.say(f"{TITLE}. Add MetaMorph stacks (.nd files, .stk or .tif stacks, or folders"
+                 + ("; you can drag them onto the table" if self._dnd_ok else "")
+                 + "), check the table, then Run. All stacks are deconvolved first; then you "
+                   "outline the cell or tissue on each image.")
+        root.after(2500, lambda: self._check_updates(quiet=True))
+
+    # ---------------- menus, drag and drop, updates ---------------- #
+    def _menus(self):
+        tk = self.tk
+        mb = tk.Menu(self.root)
+        fm = tk.Menu(mb, tearoff=0)
+        fm.add_command(label="Add files...", command=self.add_files)
+        fm.add_command(label="Add folder...", command=self.add_folder)
+        fm.add_separator()
+        fm.add_command(label="Export settings to a file...", command=self.save_preset)
+        fm.add_command(label="Import settings from a file...", command=self.load_preset)
+        mb.add_cascade(label="File", menu=fm)
+        hm = tk.Menu(mb, tearoff=0)
+        self.updcheck_var = tk.BooleanVar(value=self.settings.get("update_check", True))
+        hm.add_command(label="Check for updates now", command=lambda: self._check_updates(quiet=False))
+        hm.add_checkbutton(label="Check for updates at start", variable=self.updcheck_var,
+                           command=lambda: (self.settings.update(update_check=bool(self.updcheck_var.get())),
+                                            save_settings(self.settings)))
+        hm.add_separator()
+        hm.add_command(label="Instructions (README on GitHub)", command=lambda: self._open_url(
+            "https://github.com/BarthGrant/wormendosomeAPP#readme"))
+        mb.add_cascade(label="Help", menu=hm)
+        self.root.config(menu=mb)
+
+    def _open_url(self, url):
+        import webbrowser
+        webbrowser.open(url)
+
+    def _enable_drop(self) -> bool:
+        """Stacks and folders dropped on the window are added (needs tkinterdnd2)."""
+        try:
+            from tkinterdnd2 import TkinterDnD, DND_FILES
+            TkinterDnD._require(self.root)
+        except Exception:
+            return False
+
+        def dropped(e):
+            try:
+                paths = list(self.root.tk.splitlist(e.data))
+            except Exception:
+                paths = [e.data]
+            ok = (".nd", ".stk", ".tif", ".tiff")
+            new = [p for p in paths if (os.path.isdir(p) or p.lower().endswith(ok))
+                   and p not in self.files]
+            if new:
+                self.files += new
+                self._refresh_units()
+            else:
+                self.say("nothing to add: drop .nd, .stk or .tif stacks, or folders of them")
+            return e.action
+        try:
+            for w in (self.table, self.outer):
+                w.drop_target_register(DND_FILES)
+                w.dnd_bind("<<Drop>>", dropped)
+        except Exception:
+            return False
+        return True
+
+    def _check_updates(self, quiet: bool):
+        import time
+        if quiet:
+            if not self.settings.get("update_check", True):
+                return
+            last = float(self.settings.get("update_checked_at", 0) or 0)
+            if time.time() - last < 20 * 3600:
+                cached = self.settings.get("update_latest")
+                if cached:
+                    self._offer_update(cached, quiet=True)
+                return
+
+        def work():
+            from wormendosome.update import latest_release
+            try:
+                info = latest_release()
+            except Exception as exc:
+                if not quiet:
+                    self.root.after(0, lambda m=str(exc): self._update_msg(
+                        f"Could not check for updates ({m}). The latest version is always at "
+                        f"github.com/BarthGrant/wormendosomeAPP/releases"))
+                return
+            self.settings.update(update_checked_at=time.time(), update_latest=info)
+            save_settings(self.settings)
+            self.root.after(0, lambda: self._offer_update(info, quiet))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _update_msg(self, text):
+        from tkinter import messagebox
+        messagebox.showinfo(TITLE, text, parent=self.root)
+
+    def _offer_update(self, info: dict, quiet: bool):
+        from wormendosome.update import newer_than
+        v = info.get("version", "")
+        if not newer_than(__version__, v):
+            if not quiet:
+                self._update_msg(f"You have the latest version ({__version__}).")
+            return
+        if quiet and self.settings.get("update_skip") == v:
+            return
+        ttk = self.ttk
+        bar = self.update_bar
+        for w in bar.winfo_children():
+            w.destroy()
+        ttk.Label(bar, text=f"Version {v} is available (you have {__version__}).",
+                  font=("", 12, "bold")).pack(side="left")
+        ttk.Button(bar, text="Download", command=lambda: self._open_url(info.get("download") or info.get("url"))
+                   ).pack(side="left", padx=(12, 4))
+        ttk.Button(bar, text="What's new", command=lambda: self._open_url(info.get("url"))
+                   ).pack(side="left", padx=4)
+        ttk.Button(bar, text="Skip this version", command=lambda: (
+            self.settings.update(update_skip=v), save_settings(self.settings), bar.pack_forget())
+                   ).pack(side="right", padx=4)
+        ttk.Button(bar, text="Later", command=bar.pack_forget).pack(side="right", padx=4)
+        Tip(bar.winfo_children()[1], "Downloads the new version. Quit this app, then open "
+                                     "the new one (on a Mac: unzip it; the first time, "
+                                     "right-click > Open).")
+        bar.pack(fill="x", before=self.outer)
+
+    # ---------------- presets ---------------- #
+    def _presets(self) -> dict:
+        return dict(self.settings.get("presets", {}))
+
+    def _refresh_presets(self):
+        names = sorted(self._presets(), key=str.lower)
+        self.preset_combo.config(values=names or ["(none saved yet)"])
+
+    def _preset_chosen(self):
+        name = self.preset_var.get()
+        d = self._presets().get(name)
+        if d:
+            self._apply(d)
+            self.say(f"preset '{name}' applied")
+
+    def _preset_save(self):
+        from tkinter import simpledialog, messagebox
+        try:
+            p = self.params().to_dict()
+        except ValueError as exc:
+            messagebox.showerror(TITLE, str(exc), parent=self.root)
+            return
+        name = simpledialog.askstring("Save preset", "Name for these settings (e.g. "
+                                      "'RAB-7 intestine', 'FIRE-pHLy ALM'):",
+                                      initialvalue=self.preset_var.get() if self.preset_var.get()
+                                      in self._presets() else "", parent=self.root)
+        if not name or not name.strip():
+            return
+        name = name.strip()
+        for k in ("thresholds_file", "classifier_file"):
+            p.pop(k, None)
+        pr = self._presets()
+        if name in pr and not messagebox.askyesno(TITLE, f"Replace the preset '{name}'?",
+                                                  parent=self.root):
+            return
+        pr[name] = p
+        self.settings["presets"] = pr
+        save_settings(self.settings)
+        self._refresh_presets()
+        self.preset_var.set(name)
+        self.say(f"preset '{name}' saved (File > Export settings shares it with others)")
+
+    def _preset_delete(self):
+        from tkinter import messagebox
+        name = self.preset_var.get()
+        pr = self._presets()
+        if name in pr and messagebox.askyesno(TITLE, f"Delete the preset '{name}'?", parent=self.root):
+            del pr[name]
+            self.settings["presets"] = pr
+            save_settings(self.settings)
+            self.preset_var.set("")
+            self._refresh_presets()
+
+    # ---------------- checks before a run ---------------- #
+    def _optics_problem(self) -> str:
+        from wormendosome.checks import optics_mismatch
+        if not self.decon_var.get():
+            return ""
+        ch = self.sig_var.get().strip()
+        names = [n for u in self.units for n in u.channels] if self.units else []
+        if not ch and names:
+            ch = names[0]
+        return optics_mismatch(ch, self.vars["em_nm"].get())
+
+    def _preset_for_channel(self) -> str:
+        from wormendosome.params import MICROSCOPES
+        from wormendosome.checks import channel_colour
+        c = channel_colour(self.sig_var.get())
+        key = {"red": "red", "green": "GFP"}.get(c or "")
+        return next((n for n in MICROSCOPES if key and key in n), "") if key else ""
+
+    def _fix_optics(self):
+        name = self._preset_for_channel()
+        if name:
+            self.micro_var.set(name)
+            self._microscope_chosen()
+        else:
+            self._show_advanced(True)
+        self._validate()
+
+    def _problems(self) -> list:
+        """Problems that would make the run wrong or fail, in plain words."""
+        out = []
+        bad = [k for k, v in self.vars.items() if not _is_number(v.get())]
+        if bad:
+            out.append("not a number: " + ", ".join(bad))
+        m = self._optics_problem()
+        if m:
+            out.append(m)
+        if self.decon_var.get() and self._psf_key() == "session" and not self.psf_file:
+            out.append("no session PSF: make or choose one, or pick the theoretical or blind PSF")
+        if not self.out_var.get().strip():
+            out.append("choose where results go")
+        if not self.units:
+            out.append("add stacks")
+        return out
+
+    def _validate(self):
+        if self._loading or not hasattr(self, "ready_lbl"):
+            return
+        for k, v in self.vars.items():
+            e = self.entries.get(k)
+            if e is not None:
+                e.configure(style="TEntry" if _is_number(v.get()) else "Bad.TEntry")
+        m = self._optics_problem()
+        if m:
+            fix = self._preset_for_channel()
+            self.mismatch_lbl.config(text="⚠ " + m[0].upper() + m[1:])
+            self.mismatch_btn.config(text=("Use " + fix.split(" - ")[-1] + " optics") if fix
+                                     else "Open Advanced")
+            self.mismatch.grid(row=self._mismatch_row, column=0, sticky="w", pady=(4, 0))
+        else:
+            self.mismatch.grid_remove()
+        probs = self._problems()
+        if probs:
+            self.ready_lbl.config(text="Before running: " + "; ".join(probs), foreground="#b00020")
+        else:
+            n = len(self.units)
+            extra = f"; {self._n_bad} with problems will be skipped" if self._n_bad else ""
+            self.ready_lbl.config(text=f"Ready: {n} image(s){extra}.", foreground="#1c5a33")
+
+    def _estimate(self) -> str:
+        rate = self.settings.get("decon_s_per_mvox_iter")
+        try:
+            rate = rate * max(int(float(self.vars["decon_iterations"].get())), 1) if rate else None
+        except ValueError:
+            rate = None
+        if not self.decon_var.get():
+            return "no deconvolution"
+        mvox = 0.0
+        sig = self.sig_var.get().strip()
+        from wormendosome.metamorph import pick_channel
+        for u in self.units:
+            ch = sig if sig in u.channels else pick_channel(list(u.channels), sig) or next(iter(u.channels))
+            st = u.channels.get(ch)
+            if st is not None and st.shape_yx:
+                mvox += st.n_z * st.shape_yx[0] * st.shape_yx[1] / 1e6
+        if not rate or not mvox:
+            return "estimated after the first run on this computer"
+        sec = rate * mvox
+        t = f"about {sec / 60:.0f} min" if sec >= 90 else f"about {sec:.0f} s"
+        return f"{t} if none is re-used (saved deconvolutions are re-used)"
+
+    def _confirm_run(self, params) -> bool:
+        """One look at what is about to happen; returns True to go ahead."""
+        tk, ttk = self.tk, self.ttk
+        from collections import Counter
+        conds = Counter(c or "(none)" for c in self._conditions().values())
+        pxs = sorted({f"{st.pixel_size_um:.4g}" for u in self.units for st in u.channels.values()
+                      if st.pixel_size_um})
+        zs = sorted({f"{st.z_step_um:.3g}" for u in self.units for st in u.channels.values()
+                     if st.z_step_um and st.n_z > 1})
+        lines = [("Images", f"{len(self.units) - self._n_bad} to analyse"
+                  + (f" ({self._n_bad} with problems skipped)" if self._n_bad else "")),
+                 ("Conditions", ", ".join(f"{c} ({n})" for c, n in conds.items())),
+                 ("Channel", params.signal_channel or "(first)"),
+                 ("Microscope", self.micro_var.get()),
+                 ("Pixel / z step", f"{', '.join(pxs) or '?'} µm / {', '.join(zs) or '-'} µm"),
+                 ("Deconvolution", (f"{dict(self.PSF_CHOICES)[params.psf_mode]}, "
+                                    f"{params.decon_iterations} iterations, noise {params.noise}"
+                                    if params.deconvolve else "off")),
+                 ("Time", self._estimate()),
+                 ("Measure on", dict(self.Z_CHOICES)[params.z_projection]),
+                 ("Outlines", "automatic outline proposed, you check each" if params.auto_outline
+                  else "drawn by hand on each image")]
+        if len(pxs) > 1 or len(zs) > 1:
+            lines.append(("Note", "the stacks differ in pixel size or z step: compare "
+                                  "intensities only between stacks taken alike"))
+        m = self._optics_problem()
+        win = tk.Toplevel(self.root)
+        win.title("Ready to run")
+        win.transient(self.root)
+        f = ttk.Frame(win, padding=14)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="Check before the run starts", font=("", 13, "bold")).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        for i, (k, v) in enumerate(lines, start=1):
+            ttk.Label(f, text=k, foreground="#555").grid(row=i, column=0, sticky="nw", padx=(0, 12))
+            ttk.Label(f, text=v, wraplength=520, justify="left").grid(row=i, column=1, sticky="w")
+        r = len(lines) + 1
+        if m:
+            ttk.Label(f, text="⚠ " + m[0].upper() + m[1:], style="Warn.TLabel", wraplength=600,
+                      justify="left").grid(row=r, column=0, columnspan=2, sticky="w", pady=(10, 0))
+            r += 1
+        res = {"go": False}
+        bb = ttk.Frame(f)
+        bb.grid(row=r, column=0, columnspan=2, sticky="e", pady=(14, 0))
+
+        def go(fix=False):
+            if fix:
+                self._fix_optics()
+            res["go"] = True
+            win.destroy()
+        ttk.Button(bb, text="Cancel", command=win.destroy).pack(side="right")
+        if m and self._preset_for_channel():
+            ttk.Button(bb, text="Run anyway", command=go).pack(side="right", padx=6)
+            ttk.Button(bb, text="Fix the optics and run", style="Run.TButton", default="active",
+                       command=lambda: go(True)).pack(side="right", padx=6)
+        else:
+            ttk.Button(bb, text="Run", style="Run.TButton", default="active",
+                       command=go).pack(side="right", padx=6)
+        win.bind("<Return>", lambda e: go(bool(m and self._preset_for_channel())))
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.update_idletasks()
+        x = self.root.winfo_rootx() + max((self.root.winfo_width() - win.winfo_reqwidth()) // 2, 0)
+        y = self.root.winfo_rooty() + 120
+        win.geometry(f"+{x}+{y}")
+        win.grab_set()
+        self.root.wait_window(win)
+        return res["go"]
+
 
     # ---------------- helpers ---------------- #
     def _entry(self, parent, key, d, width):
         v = self.tk.StringVar(value=str(d[key]))
         self.vars[key] = v
-        self.ttk.Entry(parent, textvariable=v, width=width).pack(side="left", padx=(2, 8))
+        e = self.ttk.Entry(parent, textvariable=v, width=width)
+        e.pack(side="left", padx=(2, 8))
+        self.entries[key] = e
+        if key in TIPS:
+            Tip(e, TIPS[key])
 
     def _optics_values(self) -> dict:
         from wormendosome.params import OPTICS_FIELDS
@@ -630,12 +1134,7 @@ class App:
         cur = self.micro_var.get()
         if self._loading or cur not in MICROSCOPES:
             return
-        ch = self.sig_var.get().lower()
-        want = None
-        if any(t in ch for t in ("red", "rfp", "mcherry", "scarlet", "555", "561")):
-            want = next((n for n in MICROSCOPES if "red" in n), None)
-        elif any(t in ch for t in ("gfp", "488", "470", "green")):
-            want = next((n for n in MICROSCOPES if "GFP" in n), None)
+        want = self._preset_for_channel()
         if want and want != cur:
             self.micro_var.set(want)
             self._microscope_chosen()
@@ -648,6 +1147,7 @@ class App:
             self.micro_var.set(microscope_for(self._optics_values()) or self.CUSTOM)
         if key in ("pixel_size_um", "z_step_um", "") and self.units is not None:
             self._fill_table()
+        self._validate()
         self._schedule_save()
 
     def _toggle_advanced(self):
@@ -657,11 +1157,11 @@ class App:
     def _show_advanced(self, show: bool):
         self.adv_open.set(bool(show))
         if show:
-            self.adv.grid(row=self.adv_row, column=0, columnspan=3, sticky="ew", padx=6, pady=3)
-            self.adv_btn.config(text="Advanced ▾ (optics, iterations)")
+            self.adv.grid(row=self.adv_row, column=0, sticky="w")
+            self.adv_btn.config(text="Advanced settings ▾")
         else:
             self.adv.grid_remove()
-            self.adv_btn.config(text="Advanced ▸ (optics, iterations)")
+            self.adv_btn.config(text="Advanced settings ▸")
 
     def _schedule_save(self):
         """Settings are kept as they are changed (not only when a run starts)."""
@@ -747,6 +1247,7 @@ class App:
                  gpu="auto" if self.gpu_var.get() else "cpu",
                  reuse_deconvolutions=bool(self.reuse_var.get()),
                  z_projection=self._z_key(), shape_factors=self.shape_var.get(),
+                 auto_outline=bool(self.auto_var.get()),
                  thresholds_file=self.recorded_path, classifier_file=self.classifier_path)
         return Params(**d)
 
@@ -859,8 +1360,13 @@ class App:
         if any(str(v).endswith("*") for iid in self.table.get_children()
                for v in self.table.item(iid, "values")[4:6]):
             txt += "  ·  * = from the 'if not in the file' setting"
+        if not self.units and not self.unit_errors:
+            txt = ("Drag .nd files, stacks or folders onto this table, or use Add files / Add folder"
+                   if getattr(self, "_dnd_ok", False) else
+                   "Add .nd files, stacks or folders with Add files / Add folder")
         self.summary_lbl.config(text=txt)
         self._n_bad = n_bad
+        self._validate()
 
     def set_condition(self):
         from tkinter import simpledialog
@@ -1088,12 +1594,15 @@ class App:
                 self.z_combo.current([k for k, _ in self.Z_CHOICES].index(d["z_projection"]))
             if "shape_factors" in d:
                 self.shape_var.set(bool(d["shape_factors"]))
+            if "auto_outline" in d:
+                self.auto_var.set(bool(d["auto_outline"]))
         finally:
             self._loading = False
         from wormendosome.params import microscope_for
         self.micro_var.set(microscope_for(self._optics_values()) or self.CUSTOM)
         self._update_psf_label()
         self._fill_table()
+        self._validate()
         self._schedule_save()
 
     # ---------------- running ---------------- #
@@ -1231,25 +1740,25 @@ class App:
                                   "'Find missing stacks...'." if self.unit_errors else ""),
                                  parent=self.root)
             return
-        base = self.out_var.get().strip()
-        if not base:
-            messagebox.showerror(TITLE, "Choose where results go.", parent=self.root)
+        self._fill_table()
+        hard = [p for p in self._problems() if not p.startswith("the '")]   # mismatch: asked below
+        if hard:
+            messagebox.showerror(TITLE, "Before running:\n\n" + "\n".join("• " + p for p in hard),
+                                 parent=self.root)
             return
+        base = self.out_var.get().strip()
         try:
             params = self.params()
         except ValueError as exc:
             messagebox.showerror(TITLE, str(exc), parent=self.root)
             return
-        if params.deconvolve and params.psf_mode == "session" and not params.psf_file:
-            messagebox.showerror(TITLE, "Make or choose a session PSF first, or choose the "
-                                 "theoretical or blind PSF.", parent=self.root)
+        if len(self.units) - self._n_bad <= 0:
+            messagebox.showerror(TITLE, "Every image in the table has a problem (red).",
+                                 parent=self.root)
             return
-        self._fill_table()
-        if getattr(self, "_n_bad", 0):
-            if not messagebox.askyesno(TITLE, f"{self._n_bad} image(s) in the table have "
-                                       f"problems (shown in red) and would be skipped.\n\n"
-                                       f"Run with the others?", parent=self.root):
-                return
+        if not self._confirm_run(params):
+            return
+        params = self.params()                   # the optics may have been fixed
         sources = sorted({os.path.abspath(u.source) for u in self.units})
         outdir, cont = self._choose_results_folder(base, sources)
         if outdir is None:
@@ -1285,7 +1794,12 @@ class App:
         self.say(f"\nresults: {outdir}" + (f"  (continuing: {len(recorded)} outline(s) re-used)"
                                            if recorded and cont else ""))
 
-        def phase(name, seconds):
+        def phase(name, seconds, info=None):
+            mv = (info or {}).get("mvox", 0)
+            if name == "deconvolved" and mv > 1 and seconds > 5:
+                self.settings["decon_s_per_mvox_iter"] = round(
+                    seconds / mv / max(params.decon_iterations, 1), 5)
+                save_settings(self.settings)
             if name == "deconvolved" and seconds > 20:
                 self._notify("Deconvolution finished", "All stacks are deconvolved - time to "
                              "draw the outlines.")
@@ -1305,6 +1819,13 @@ class App:
                 save_settings(self.settings)
                 self.root.after(0, lambda: self.report_btn.state(
                     ["!disabled"] if self.last_report else ["disabled"]))
+                self.root.after(0, lambda: self.results_lbl.config(text=f"last results: {outdir}"))
+                n_bad = sum(1 for r in res["rows"] if (r.get("qc_n_bad") or 0) > 0)
+                if n_bad:
+                    self.say(f"{n_bad} image(s) have quality problems - see the red flags in "
+                             f"the report")
+                if self.last_report and self.settings.get("open_report", True):
+                    self.root.after(0, self.open_report)
             except RunStopped:
                 self.say("run stopped before any image was analysed; the deconvolutions are "
                          "saved, so the next run into the same folder starts with the outlines")

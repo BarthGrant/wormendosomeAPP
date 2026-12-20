@@ -80,6 +80,21 @@ if sys.platform == "darwin":
         print(f"Metal build: {_pkg} bundled")
         break
 
+# drag and drop: tkinterdnd2 loads its Tcl extension (tkdnd) from its own folder
+try:
+    from PyInstaller.utils.hooks import collect_data_files
+    import tkinterdnd2  # noqa: F401
+    extra_datas += collect_data_files("tkinterdnd2", include_py_files=False)
+    print("drag and drop: tkinterdnd2 bundled")
+except ImportError:
+    print("drag and drop: tkinterdnd2 not installed")
+try:
+    from PyInstaller.utils.hooks import collect_data_files
+    import certifi  # noqa: F401
+    extra_datas += collect_data_files("certifi")
+except ImportError:
+    pass
+
 a = Analysis(
     ["app.py"],
     pathex=[os.path.abspath(".")],
@@ -90,7 +105,8 @@ a = Analysis(
         "wormendosome.pipeline", "wormendosome.batch", "wormendosome.shape",
         "wormendosome.review", "wormendosome.classifier", "wormendosome.report",
         "wormendosome.presets", "wormendosome.accel", "wormendosome.params",
-        "wormendosome.figures",
+        "wormendosome.figures", "wormendosome.checks", "wormendosome.autooutline",
+        "wormendosome.methods", "wormendosome.update", "certifi", "tkinterdnd2",
         "gfpstats", "gfpstats.data", "gfpstats.stats", "gfpstats.plot", "gfpstats.statsapp",
         "matplotlib.backends.backend_tkagg", "matplotlib.backends.backend_agg",
         "matplotlib.backends.backend_pdf", "matplotlib.backends.backend_svg",

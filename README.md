@@ -1,10 +1,11 @@
 # wormendosomeAPP
 
-Version 1.2.1
+Version 1.3.0
 
 Quantifies endosomes and other fluorescent puncta in *C. elegans* tissues (intestine,
 coelomocytes, hypodermis, ALM neurons, ...) from spinning-disk z-stacks acquired in
-MetaMorph. Each stack is **deconvolved in 3D**, the tissue is **outlined by hand**,
+MetaMorph. Each stack is **deconvolved in 3D**, the tissue is **outlined by hand** (or
+from an automatic outline of the cell body that you check),
 and puncta are found by thresholds or a trained classifier. Optionally a **DAPI
 channel** marks autofluorescent gut granules, which are then left out.
 
@@ -48,6 +49,43 @@ $env:WORMENDOSOME_LOG="$PWD\selftest.txt"; Start-Process .\wormendosomeAPP.exe -
 
 The GPU line should name your card. If it reports an insufficient driver, update the
 NVIDIA driver.
+
+## The window
+
+The main window is laid out in the order of the work:
+
+1. **Add stacks and set conditions** - drag `.nd` files, stacks or folders onto the
+   table (or *Add files* / *Add folder*); check the table.
+2. **Channel and microscope** - the channel to analyse and the microscope preset. If
+   the channel's name says red (or GFP) but the optics are set for the other colour,
+   a red warning appears with a one-click fix: the PSF, and so the deconvolution, would
+   otherwise be wrong. **Experiment presets** save every setting under a name (e.g.
+   *FIRE-pHLy ALM*, *RAB-7 intestine*) and set them all again in one click; *Export* /
+   *Import* share them as files.
+3. **Analysis** - deconvolution, what to measure on, and whether outlines start from
+   an automatic outline. Optics, iterations and puncta thresholds are under *Advanced
+   settings*. Rest the pointer on a setting for an explanation.
+4. **Run** - the line beside *Run analysis* says what must be fixed first, or that the
+   run is ready. Run shows a summary (images, conditions, channel, microscope, pixel
+   size, deconvolution, expected time) before anything starts.
+5. **Results** - the report opens by itself when a run finishes; Stats, figure panels
+   and the results folder are here.
+
+At start the app checks GitHub (at most once a day) for a newer version and offers to
+download it; *Help > Check for updates at start* switches this off. Nothing but the
+request for the latest release is sent.
+
+## Quality checks
+
+Every stack is checked while it is read: saturated pixels, a dim signal (brightest
+signal against the noise), the sharpest slice at the top or bottom of the stack (the
+stack may not cover the cell), drift or movement between the top and bottom of the
+stack, and a failed deconvolution. The flags appear above the image in the review
+window, on the image's card in the report (red for problems, amber for notes) and in
+`per_animal.csv` (`qc_flags`, `qc_bad`); Stats counts images with red flags as
+*flagged*, so they can be marked or left out. **Exclude image...** in the review window
+leaves an image out with a reason (out of focus, damaged cell, wrong cell, ...), which
+is listed in the report and `excluded.csv`.
 
 ## Running it
 
@@ -194,7 +232,16 @@ toolbar magnifier) and the puncta brightness, then **View set**. The zoom and br
 are kept for the following images: there one click on the cell centres it and the pen
 switches to drawing (choose pen *Centre* to re-centre, or change the zoom at any time).
 Draw the tissue outline on the deconvolved
-image (*Draw*, then *Add* / *Erase*); the left panel shows the DAPI channel with the
+image (*Draw*, then *Add* / *Erase*), or press **Auto outline**: it finds the cell body
+near the centre of the view (or the brightest one in the image) and leaves out
+structures thinner than 1.6 µm, such as neurites (*Advanced settings* changes this).
+With *start each outline from an automatic outline* ticked, every image opens with one
+already drawn; clicking another cell with the *Centre* pen outlines that one instead.
+Check it and correct it with *Add* / *Erase*. On 9 ALM touch-neuron images it agreed
+with hand-drawn outlines with a median Dice score of 0.87 (0.74-0.91); hand outlines
+tended to include more of the proximal neurite. It has not been tested on intestine.
+Each image's results record whether its outline was drawn by hand, automatic, or
+automatic and corrected (`outline_how`); the left panel shows the DAPI channel with the
 excluded granules, or the image before deconvolution. Then choose the puncta:
 **Thresholds** (lower: median + k·SD of the outline, upper optional) or a
 **Classifier** you train by painting puncta and background (*Train*, *Check*). The
@@ -211,7 +258,9 @@ in `thresholds.csv`; **Re-use outlines...** applies them again to a later run.
 | `images/*_deconvolved_projection.tif` | 32-bit, calibrated |
 | `images/*_QC.png` | before / after deconvolution with outline and puncta, DAPI granules, PSF (x-z) |
 | `thresholds.csv`, `rois/` | outlines and thresholds, for re-use |
-| `report.html` | settings, per-condition summary, every image's QC picture |
+| `report.html` | a draft Methods paragraph, settings, per-condition summary, excluded images, every image's close-up of its outline and puncta, QC picture and quality flags |
+| `methods.txt` | the draft Methods paragraph: deconvolution, PSF, projection, outlines, puncta thresholds, exclusions, n per condition, the default statistical test, software version; fill in the parts in [brackets] |
+| `excluded.csv` | images left out in the review, with the reason and their quality flags |
 | `run_settings.txt` | every parameter, the PSF, each image's files |
 
 **Open in Stats** compares conditions (rank or t tests, figures).
