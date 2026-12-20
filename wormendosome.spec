@@ -88,6 +88,18 @@ try:
     print("drag and drop: tkinterdnd2 bundled")
 except ImportError:
     print("drag and drop: tkinterdnd2 not installed")
+# other microscope formats (each optional): Nikon .nd2 loads parts of itself lazily
+for _pkg in ("nd2",):
+    try:
+        __import__(_pkg)
+        from PyInstaller.utils.hooks import collect_all
+        _d, _b, _h = collect_all(_pkg)
+        extra_datas += _d
+        extra_binaries += _b
+        extra_hidden += _h
+        print(f"formats: {_pkg} bundled")
+    except ImportError:
+        print(f"formats: {_pkg} not installed")
 try:
     from PyInstaller.utils.hooks import collect_data_files
     import certifi  # noqa: F401
@@ -107,6 +119,7 @@ a = Analysis(
         "wormendosome.presets", "wormendosome.accel", "wormendosome.params",
         "wormendosome.figures", "wormendosome.checks", "wormendosome.autooutline",
         "wormendosome.methods", "wormendosome.update", "certifi", "tkinterdnd2",
+        "wormendosome.formats", "czifile", "readlif", "readlif.reader", "bs4",
         "gfpstats", "gfpstats.data", "gfpstats.stats", "gfpstats.plot", "gfpstats.statsapp",
         "matplotlib.backends.backend_tkagg", "matplotlib.backends.backend_agg",
         "matplotlib.backends.backend_pdf", "matplotlib.backends.backend_svg",

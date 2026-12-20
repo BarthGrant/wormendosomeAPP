@@ -43,6 +43,8 @@ EOF
 echo "== installing dependencies =="
 "$PY" -m pip install --upgrade pip
 "$PY" -m pip install -r requirements.txt pyinstaller
+# Nikon .nd2 reader, without its optional extras (dask, ome-types), which it does not need here
+"$PY" -m pip install --no-deps nd2 || echo "WARNING: nd2 not installed; .nd2 files will not open"
 
 echo "== Metal (Apple GPU) support =="
 if "$PY" -m pip install mlx; then

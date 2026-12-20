@@ -75,7 +75,7 @@ def run_selftest() -> int:
             "gfpstats.plot", "gfpstats.statsapp", "sklearn", "sklearn.ensemble", "joblib",
             "wormendosome.accel", "wormendosome.params", "wormendosome.figures",
             "wormendosome.checks", "wormendosome.autooutline", "wormendosome.methods",
-            "wormendosome.update"]
+            "wormendosome.update", "wormendosome.formats"]
     ok = 0
     for m in mods:
         try:
@@ -235,6 +235,29 @@ def run_selftest() -> int:
         am, _seed = auto_outline(cell, 0.11)
         if not (am[100, 90] and not am[99, 190]):
             failures.append("automatic outline did not find the cell body")
+        # a FIJI hyperstack (time, z, channel) is split into channels, first time point
+        import tifffile
+        hs = np.zeros((2, 4, 2, 24, 24), np.uint16)
+        hs[:, :, 0] += 100
+        hs[:, :, 1] += 200
+        hs[1] += 5
+        tifffile.imwrite(os.path.join(td, "hyper.tif"), hs, imagej=True, resolution=(10, 10),
+                         metadata={"axes": "TZCYX", "spacing": 0.3, "unit": "um"})
+        from wormendosome.metamorph import find_units as _fu
+        hu = _fu([os.path.join(td, "hyper.tif")])
+        if not (len(hu) == 1 and len(hu[0].channels) == 2
+                and [int(c.load().max()) for c in hu[0].channels.values()] == [100, 200]
+                and hu[0].channels["C1"].n_z == 4 and hu[0].channels["C1"].z_step_um == 0.3):
+            failures.append("multi-channel TIFF not split into its channels")
+        readers = []
+        for mod, ext in (("nd2", ".nd2"), ("czifile", ".czi"), ("readlif", ".lif")):
+            try:
+                importlib.import_module(mod)
+                readers.append(ext)
+            except Exception:
+                pass
+        print("  file formats          MetaMorph .nd/.stk/.tif, multi-channel and OME TIFF"
+              + (", " + " ".join(readers) if readers else ""))
         from wormendosome.update import newer_than
         if not (newer_than("1.2.2", "1.3.0") and not newer_than("1.3.0", "1.2.10")):
             failures.append("version comparison wrong")
@@ -808,7 +831,7 @@ class App:
                 paths = list(self.root.tk.splitlist(e.data))
             except Exception:
                 paths = [e.data]
-            ok = (".nd", ".stk", ".tif", ".tiff")
+            ok = (".nd", ".stk", ".tif", ".tiff", ".nd2", ".czi", ".lif")
             new = [p for p in paths if (os.path.isdir(p) or p.lower().endswith(ok))
                    and p not in self.files]
             if new:
@@ -946,13 +969,46 @@ class App:
         names = [n for u in self.units for n in u.channels] if self.units else []
         if not ch and names:
             ch = names[0]
-        return optics_mismatch(ch, self.vars["em_nm"].get())
+        m = optics_mismatch(ch, self.vars["em_nm"].get())
+        if m or not self.units:
+            return m
+        from wormendosome.checks import channel_colour, emission_colour
+        from wormendosome.metamorph import pick_channel
+        if channel_colour(ch):
+            return m
+        for u in self.units:                       # e.g. 'C1': go by the file's emission
+            k = ch if ch in u.channels else pick_channel(list(u.channels), ch)
+            st = u.channels.get(k) if k else None
+            if st is not None and st.wavelength_nm:
+                file_c = emission_colour(st.wavelength_nm)
+                opt_c = emission_colour(self.vars["em_nm"].get())
+                if file_c and opt_c and file_c != opt_c:
+                    return (f"the '{ch}' channel was recorded at {st.wavelength_nm:g} nm "
+                            f"({file_c}), but the optics are set for {opt_c} emission "
+                            f"({float(self.vars['em_nm'].get()):g} nm): the PSF, and so the "
+                            f"deconvolution, would be wrong")
+                break
+        return m
+
+    def _channel_colour_now(self) -> "str | None":
+        """The analysed channel's colour: from its name, else from the emission
+        wavelength recorded in the files (e.g. a channel called 'C1')."""
+        from wormendosome.checks import channel_colour, emission_colour
+        from wormendosome.metamorph import pick_channel
+        ch = self.sig_var.get().strip()
+        c = channel_colour(ch)
+        if c or not self.units:
+            return c
+        for u in self.units:
+            k = ch if ch in u.channels else pick_channel(list(u.channels), ch)
+            st = u.channels.get(k) if k else None
+            if st is not None and st.wavelength_nm:
+                return emission_colour(st.wavelength_nm)
+        return None
 
     def _preset_for_channel(self) -> str:
         from wormendosome.params import MICROSCOPES
-        from wormendosome.checks import channel_colour
-        c = channel_colour(self.sig_var.get())
-        key = {"red": "red", "green": "GFP"}.get(c or "")
+        key = {"red": "red", "green": "GFP"}.get(self._channel_colour_now() or "")
         return next((n for n in MICROSCOPES if key and key in n), "") if key else ""
 
     def _fix_optics(self):
@@ -1279,9 +1335,12 @@ class App:
                 self.dapi_var.set(dap[0])
         self._fill_table()
         msg = f"{len(self.units)} image(s) in {len(self.files)} chosen file(s)/folder(s)"
-        if self.unit_errors:
-            msg += (f"; {len(self.unit_errors)} .nd file(s) without their stacks - see the "
+        n_nd = sum(1 for p, _ in self.unit_errors if p.lower().endswith(".nd"))
+        if n_nd:
+            msg += (f"; {n_nd} .nd file(s) without their stacks - see the "
                     f"table, or use 'Find missing stacks...'")
+        if len(self.unit_errors) > n_nd:
+            msg += f"; {len(self.unit_errors) - n_nd} file(s) could not be read - see the table"
         self.say(msg)
 
     def _conditions(self) -> dict:
@@ -1303,6 +1362,7 @@ class App:
             problems.append(f"no '{sig}' channel")
         st = u.channels.get(ch) if ch else next(iter(u.channels.values()))
         if st is not None:
+            notes += list(getattr(st, "notes", []))
             if not st.pixel_size_um and not px_fallback:
                 problems.append("pixel size not in file: enter 'pixel µm'")
             if decon and st.n_z > 1 and not st.z_step_um and not dz_fallback:
@@ -1332,7 +1392,8 @@ class App:
         pending = []                           # problems first, so they are seen
         for path, exc in self.unit_errors:
             pending.append((0, ("", os.path.basename(path), "", "", "", "",
-                                f"stacks not found: {exc}"), ("bad",), ("error", path)))
+                                (f"stacks not found: {exc}" if path.lower().endswith(".nd")
+                                 else f"cannot read: {exc}")), ("bad",), ("error", path)))
         for u in self.units:
             st, problems, notes = self._unit_check(u, px_fb, dz_fb, decon, sig)
             px = (f"{st.pixel_size_um:.4g}" if st is not None and st.pixel_size_um else
@@ -1400,8 +1461,9 @@ class App:
 
     def add_files(self):
         from tkinter import filedialog
-        fs = filedialog.askopenfilenames(title="MetaMorph stacks", parent=self.root,
-                                         filetypes=[("MetaMorph", "*.nd *.stk *.STK *.tif *.TIF *.tiff"),
+        fs = filedialog.askopenfilenames(title="Image stacks", parent=self.root,
+                                         filetypes=[("Image stacks", "*.nd *.stk *.STK *.tif *.TIF "
+                                                     "*.tiff *.nd2 *.czi *.lif"),
                                                     ("all files", "*")])
         if fs:
             self.files += [f for f in fs if f not in self.files]

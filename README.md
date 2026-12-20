@@ -1,6 +1,6 @@
 # wormendosomeAPP
 
-Version 1.3.0
+Version 1.4.0
 
 Quantifies endosomes and other fluorescent puncta in *C. elegans* tissues (intestine,
 coelomocytes, hypodermis, ALM neurons, ...) from spinning-disk z-stacks acquired in
@@ -57,7 +57,7 @@ The main window is laid out in the order of the work:
 1. **Add stacks and set conditions** - drag `.nd` files, stacks or folders onto the
    table (or *Add files* / *Add folder*); check the table.
 2. **Channel and microscope** - the channel to analyse and the microscope preset. If
-   the channel's name says red (or GFP) but the optics are set for the other colour,
+   the channel (by its name, or the emission wavelength recorded in the file) is red (or GFP) but the optics are set for the other colour,
    a red warning appears with a one-click fix: the PSF, and so the deconvolution, would
    otherwise be wrong. **Experiment presets** save every setting under a name (e.g.
    *FIRE-pHLy ALM*, *RAB-7 intestine*) and set them all again in one click; *Export* /
@@ -109,7 +109,18 @@ earlier run, since they are drawn by hand.
   `<name>_w1GFP_s1.STK` etc. next to the `.nd`.
 * **`.stk`** stacks, and **multi-page MetaSeries `.tif`** stacks. Loose stacks are
   paired into channels by name: `Worm1_w1GFP.stk` + `Worm1_w2DAPI.stk`.
-* **Folders** are searched for both.
+* **Multi-channel TIFFs**: FIJI/ImageJ hyperstacks and OME-TIFFs are split into their
+  channels (named from the OME metadata, or C1, C2, ... for ImageJ files); pixel size
+  and z step come from the file's calibration. An OME-TIFF with several images gives
+  one image per series.
+* **Nikon `.nd2`, Zeiss `.czi`, Leica `.lif`**: each stage position (`.nd2`), scene
+  (`.czi`) or series (`.lif`) becomes one image, with its channels, pixel size, z step
+  and (for `.nd2` and `.czi`) emission wavelengths read from the file. Tiled `.czi`
+  scans are stitched as Zen stores them; for a `.lif` mosaic only the first tile is
+  used; line scans and lambda scans in a `.lif` are skipped.
+* For every format only the **first time point** of a time series is used, and the
+  table says so.
+* **Folders** are searched for all of these.
 
 **The stack table** lists every image before anything runs: its condition, channels,
 slices, pixel size, z step and a check. Problems (no pixel size, no z step when
