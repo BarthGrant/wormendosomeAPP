@@ -356,7 +356,12 @@ def prepare_unit(unit: Unit, params: Params, psfs: PSFProvider, on_warning=None,
 
     acq = SimpleNamespace(pixel_size_nm=px * 1000.0, z_step_um=dz, n_z=data.shape[0],
                           bands=[], bit_depth=[bits] if bits else [])
-    if params.z_projection == "each" and data.shape[0] > 1:
+    one_slice = params.z_projection == "slice"
+    if one_slice:
+        from .checks import sharpest_slice
+        z0 = sharpest_slice(data)
+        planes = [(decon[z0], label, z0)]
+    elif params.z_projection == "each" and data.shape[0] > 1:
         planes = [(decon[z], f"{label} [z{z + 1}]", z) for z in range(data.shape[0])]
     elif params.z_projection == "sum":
         planes = [(decon.sum(axis=0), label, None)]
@@ -380,13 +385,55 @@ def prepare_unit(unit: Unit, params: Params, psfs: PSFProvider, on_warning=None,
                                else f"{sig_name} before deconvolution"),
                 "dapi": dapi_proj, "raw_proj": raw_proj if z is None else np.maximum(data[z] - bg, 0),
                 "background": bg, "decon": info, "z": z, "n_z": data.shape[0],
-                "decon_stack": None, "decon_stack_file": stack_file if z in (None, 0) else "",
+                "decon_stack": None, "decon_stack_file": stack_file if (one_slice or z in (None, 0)) else "",
                 "stem": safe_name(stem + lab[len(label):]) if lab != label else stem,
                 "channel": sig_name, "dapi_channel": dapi_name or "", "qc": qc}
+        if one_slice:
+            prep["sharpest_z"] = z
+            prep["slice_fn"] = _slice_reader(decon if params.deconvolve else None,
+                                             stack_file if params.deconvolve else "", data, bg)
         if dapi_proj is not None:
             prep["exclude_fn"] = (lambda roi, _d=dapi_proj: granule_mask(_d, roi, params, acq.pixel_size_nm))
         preps.append(prep)
     return preps
+
+
+def _slice_reader(decon, stack_file, data, bg):
+    """A function z -> (deconvolved slice, slice before deconvolution) for choosing the
+    slice in the review window.  A deconvolved stack saved to disk is read a slice at a
+    time instead of being kept in memory."""
+    keep = None if stack_file else decon
+    raw = data
+
+    def read(z):
+        if not stack_file and keep is None:          # not deconvolved
+            d = np.maximum(raw[z] - bg, 0)
+        elif keep is not None:
+            d = keep[z]
+        else:
+            import tifffile as _tf
+            try:
+                d = _tf.imread(stack_file, key=int(z))
+            except Exception:
+                d = _tf.imread(stack_file)[int(z)]
+        return np.asarray(d, np.float32), np.maximum(raw[z] - bg, 0)
+    return read
+
+
+def set_slice(prep: dict, z: int, params: Params) -> None:
+    """Make a prepared image (measured on one slice) use slice ``z`` instead: the image
+    shown, measured and saved, and its automatic puncta threshold."""
+    fn = prep.get("slice_fn")
+    if fn is None:
+        raise ValueError("this image is not measured on a single slice")
+    z = int(min(max(z, 0), prep["n_z"] - 1))
+    img, raw = fn(z)
+    seg = subtract_background(img, params.background_radius_um, prep["acq"].pixel_size_nm)
+    med, sig = roi_robust_stats(seg, np.ones(seg.shape, bool))
+    prep.update(gfp=img, gfp_seg=seg, raw_proj=raw, z=z,
+                puncta_threshold_auto=float(med + params.puncta_k_sigma * sig))
+    if prep.get("dapi") is None:
+        prep["autofluor"] = prep["roi_smoothed"] = raw
 
 
 def granule_mask(dapi: np.ndarray, roi: np.ndarray, params: Params, pixel_size_nm: float) -> np.ndarray:
@@ -527,7 +574,7 @@ def finish_image(prep: dict, params: Params, roi_threshold=None,
                            k_sigma=k_eff if np.isfinite(k_eff) else params.puncta_k_sigma,
                            min_area_um2=params.puncta_min_area_um2,
                            smooth_px=params.puncta_smooth_px,
-                           mask=(lbl > 0) if classifier is not None else None)
+                           mask=lbl > 0)   # the same objects as the puncta measurements
         row.update({f"shape_{k}": v for k, v in sf.items()})
         if params.shape_stability and classifier is None:
             kc = k_eff if (puncta_threshold is not None and np.isfinite(k_eff)) else 2.5

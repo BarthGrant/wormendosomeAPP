@@ -61,6 +61,23 @@ def conditions_for(results_dir: str, stacks: list) -> dict:
     return cond
 
 
+def measured_slices(results_dir: str) -> dict:
+    """stem -> slice number (1-based) that was measured, for images measured on one
+    slice, from the run's per_animal.csv."""
+    out = {}
+    pa = os.path.join(results_dir, "per_animal.csv")
+    if os.path.exists(pa):
+        with open(pa, newline="", encoding="utf-8-sig") as fh:
+            for r in csv.DictReader(fh):
+                zp = (r.get("z_projection") or "").strip()
+                if r.get("image_stem") and zp.startswith("slice "):
+                    try:
+                        out[r["image_stem"]] = int(zp.split()[1])
+                    except (IndexError, ValueError):
+                        pass
+    return out
+
+
 def project(stack: np.ndarray, how: str, z: "int | None" = None) -> np.ndarray:
     stack = np.asarray(stack, np.float32)
     if stack.ndim == 2:
@@ -117,11 +134,12 @@ def make_panels(results_dir: str, how: str = "max", z: "int | None" = None,
         raise ValueError(f"no deconvolved stacks in {os.path.join(results_dir, 'deconvolved')}; "
                          f"run an analysis with deconvolution into this folder first")
     cond = conditions_for(results_dir, stacks)
+    measured = measured_slices(results_dir) if (how == "slice" and z is None) else {}
     imgs = []
     for k, (stem, path, rec) in enumerate(stacks):
         if progress:
             progress(k, len(stacks), stem)
-        img = project(tifffile.imread(path), how, z)
+        img = project(tifffile.imread(path), how, z if z is not None else measured.get(stem))
         px = float(rec.get("pixel_um") or 0) or None
         box = None
         if crop_to_outline:
@@ -157,7 +175,8 @@ def make_panels(results_dir: str, how: str = "max", z: "int | None" = None,
     sheet = _contact_sheet(shown, outdir, scale_bar_um, order=list(dict.fromkeys(cond.values())))
     written += sheet
     proj = {"max": "maximum projection", "sum": "sum projection",
-            "slice": f"slice {z if z else '(middle)'}"}[how]
+            "slice": (f"slice {z}" if z else "the slice measured for each image (the middle "
+                      "slice where none was)" if measured else "the middle slice")}[how]
     with open(os.path.join(outdir, "panels_settings.txt"), "w") as fh:
         fh.write(f"Figure panels made {time.strftime('%Y-%m-%d %H:%M')} from the deconvolved "
                  f"stacks in {os.path.join(results_dir, 'deconvolved')}\n\n")

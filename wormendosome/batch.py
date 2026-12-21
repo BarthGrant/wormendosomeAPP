@@ -10,7 +10,7 @@ import time
 import numpy as np
 
 from .metamorph import collect_inputs, find_units
-from .pipeline import (Params, PSFProvider, prepare_unit, finish_image, save_outputs,
+from .pipeline import (Params, PSFProvider, prepare_unit, finish_image, save_outputs, set_slice,
                        write_run_settings, safe_name, DECON_DIR, unit_stem)
 
 
@@ -73,7 +73,8 @@ def read_thresholds(path: str) -> dict:
                     row["classifier_file"].strip()) if (row.get("classifier_file") or "").strip()
                     else None),
                 "mask": (m if os.path.isabs(m) else os.path.join(base, m)) if m else None,
-                "outline_how": (row.get("outline_how") or "").strip()}
+                "outline_how": (row.get("outline_how") or "").strip(),
+                "slice": (lambda v: int(v) if v and v >= 1 else None)(num(row.get("slice")))}
     return out
 
 
@@ -83,10 +84,9 @@ def save_outline(mask: np.ndarray, outdir: str, stem: str, pixel_size_nm: float)
     d = os.path.join(outdir, "rois")
     os.makedirs(d, exist_ok=True)
     p = os.path.join(d, f"{stem}_outline.tif")
-    px_per_cm = 1e7 / pixel_size_nm
-    tifffile.imwrite(p, (np.asarray(mask, bool) * 255).astype(np.uint8),
-                     resolution=(px_per_cm, px_per_cm), resolutionunit="CENTIMETER",
-                     metadata={"unit": "um", "axes": "YX"})
+    px_per_um = 1000.0 / pixel_size_nm
+    tifffile.imwrite(p, (np.asarray(mask, bool) * 255).astype(np.uint8), imagej=True,
+                     resolution=(px_per_um, px_per_um), metadata={"unit": "um", "axes": "YX"})
     return p
 
 
@@ -238,9 +238,17 @@ def run_batch(files: list, params: Params, outdir: str,
         except TypeError:
             on_phase("deconvolved", el)
 
-    # Phase 2: outlines (drawn, or re-used from an earlier run) and puncta.
+    # Phase 2: outlines (drawn, or re-used from an earlier run) and puncta.  A blind
+    # review shows the images in a random order (and the review window hides their
+    # names and conditions); the outputs are put back in the usual order afterwards.
+    review_order = [(unit, [prep]) for unit, preps in prepared for prep in preps]
+    orig_index = {id(prep): k for k, (_, (prep,)) in enumerate(review_order)}
+    if getattr(params, "blind_review", False):
+        import random
+        random.SystemRandom().shuffle(review_order)
+    row_index = []
     pos = -1
-    for unit, preps in prepared:
+    for unit, preps in review_order:
         for prep in preps:
             pos += 1
             name = prep["label"]
@@ -270,6 +278,11 @@ def run_batch(files: list, params: Params, outdir: str,
                         mask = None
                 source = "earlier run"
                 outline_how = rec.get("outline_how") or "re-used from an earlier run"
+                if rec.get("slice") and prep.get("slice_fn") is not None:
+                    try:
+                        set_slice(prep, rec["slice"] - 1, params)   # the slice used then
+                    except Exception as exc:
+                        _warn(f"{name}: could not use slice {rec['slice']} from the earlier run ({exc})")
             if mask is None and review is not None:
                 decision = review(prep, pos, n_imgs)
                 act = decision.get("action")
@@ -322,12 +335,14 @@ def run_batch(files: list, params: Params, outdir: str,
                              classifier_cutoff=r["classifier_cutoff"],
                              classifier_file=_clf_file(use_clf) if use_clf is not None else "",
                              puncta_threshold_auto=r["puncta_threshold_auto"],
-                             puncta_k_sigma_effective=r["puncta_k_sigma_effective"]))
+                             puncta_k_sigma_effective=r["puncta_k_sigma_effective"],
+                             slice=(prep["z"] + 1) if prep.get("slice_fn") is not None else ""))
             r["condition"] = (conditions_by_label or {}).get(unit.label,
                                                              conditions.get(unit.source, ""))
             r["image_stem"] = stem
             r["outline_how"] = outline_how
             rows.append(r)
+            row_index.append(orig_index[id(prep)])
             write_thresholds(outdir, used)        # after every image: a stopped run resumes
             written = save_outputs(res, os.path.join(outdir, "images"), stem, params)
             outputs += written
@@ -336,10 +351,10 @@ def run_batch(files: list, params: Params, outdir: str,
             if per_object_csv:
                 po = res["per_object"]
                 for j in range(len(po["area_um2"])):
-                    per_obj.append(dict(file=name, condition=r["condition"], object_id=j + 1,
+                    per_obj.append(dict(_k=orig_index[id(prep)], file=name, condition=r["condition"], object_id=j + 1,
                                         **{k: float(po[k][j]) for k in po}))
             for k in ("gfp", "gfp_seg", "autofluor", "roi_smoothed", "raw_proj", "dapi",
-                      "decon_stack", "exclude_fn"):
+                      "decon_stack", "exclude_fn", "slice_fn"):
                 prep[k] = None          # free memory once an image is finished
         if stopped:
             break
@@ -357,6 +372,13 @@ def run_batch(files: list, params: Params, outdir: str,
         _warn("the images in this run have different pixel sizes or z steps; puncta counts "
               "and areas can be compared, but intensities only between images taken alike")
 
+    # back into the usual order (it differs only after a blind review)
+    srt = sorted(range(len(rows)), key=lambda i: row_index[i])
+    rows = [rows[i] for i in srt]
+    qc_paths = [qc_paths[i] for i in srt] if len(qc_paths) == len(srt) else qc_paths
+    per_obj.sort(key=lambda d: d["_k"])
+    for d in per_obj:
+        d.pop("_k", None)
     write_thresholds(outdir, used)
     with open(os.path.join(outdir, "per_animal.csv"), "w", newline="") as fh:
         keys = list(dict.fromkeys(k for r in rows for k in r))

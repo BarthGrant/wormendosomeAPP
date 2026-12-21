@@ -77,7 +77,10 @@ def stack_qc(data, raw, top_value, pixel_um: float, decon=None) -> list:
     proj = data.max(axis=0)
     bg = float(np.median(proj))
     noise = float(np.median(np.abs(data[nz // 2] - np.median(data[nz // 2]))) * 1.4826) or 1.0
-    peak = float(np.percentile(ndi.gaussian_filter(proj, 1.0), 99.95)) - bg
+    # the brightest point, after a 3x3 median (removes single hot pixels) and slight
+    # smoothing; a percentile of the whole field would depend on how much of the
+    # field the cell fills
+    peak = float(ndi.gaussian_filter(ndi.median_filter(proj, size=3), 1.0).max()) - bg
     snr = peak / noise
     if snr < 4:
         flags.append((f"dim: the brightest signal is only {snr:.1f}× the noise", "bad"))
@@ -86,13 +89,7 @@ def stack_qc(data, raw, top_value, pixel_um: float, decon=None) -> list:
 
     # focus: which slice is sharpest, in the brightest part of the field
     if nz >= 5:
-        sm = ndi.gaussian_filter(proj, 2.0)
-        sel = sm >= np.percentile(sm, 99.0)
-        sharp = []
-        for z in range(nz):
-            lap = ndi.laplace(ndi.gaussian_filter(data[z], 1.0))
-            sharp.append(float(np.var(lap[sel])))
-        best = int(np.argmax(sharp))
+        best = sharpest_slice(data)
         if best in (0, nz - 1):
             flags.append((f"sharpest slice is the {'first' if best == 0 else 'last'} of {nz}: "
                           f"the stack may not cover the whole cell", "warn"))
@@ -122,3 +119,18 @@ def stack_qc(data, raw, top_value, pixel_um: float, decon=None) -> list:
 
 def flags_text(flags: list) -> str:
     return "; ".join(t for t, _ in flags)
+
+
+def sharpest_slice(data) -> int:
+    """Index of the sharpest slice of a z-stack (largest variance of the Laplacian),
+    judged in the brightest 1% of the field, where the cell is."""
+    import numpy as np
+    from scipy import ndimage as ndi
+    data = np.asarray(data, np.float32)
+    if data.ndim < 3 or data.shape[0] < 2:
+        return 0
+    sm = ndi.gaussian_filter(data.max(axis=0), 2.0)
+    sel = sm >= np.percentile(sm, 99.0)
+    sharp = [float(np.var(ndi.laplace(ndi.gaussian_filter(data[z], 1.0))[sel]))
+             for z in range(data.shape[0])]
+    return int(np.argmax(sharp))

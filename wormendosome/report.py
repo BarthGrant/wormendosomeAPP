@@ -114,7 +114,7 @@ def write_report(outdir: str, rows: list, qc_paths: list, psf_desc: str, params,
                             + (f", {params.pinhole_um:g} µm pinholes, pinhole leak {params.crosstalk:g}"
                                if params.modality == "spinning_disk" else "")),
                  ("z-stacks", {"max": "maximum projection", "sum": "sum projection",
-                               "each": "each slice"}.get(params.z_projection, params.z_projection)),
+                               "each": "each slice", "slice": "one slice per image"}.get(params.z_projection, params.z_projection)),
                  ("gut granules", f"excluded using '{params.dapi_channel}' channel"
                   if params.dapi_channel else "no DAPI channel"),
                  ("puncta threshold", f"median + {params.puncta_k_sigma} × robust SD (unless set by hand)"),

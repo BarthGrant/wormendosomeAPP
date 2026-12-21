@@ -60,7 +60,8 @@ def methods_text(params, rows: list, psf_desc: str, excluded: "list | None" = No
                  + f", using {psf}"
                  + (f" (computed on {', '.join(k for k in dev if k)})" if any(dev) else "") + ".")
     proj = {"max": "maximum-intensity projections", "sum": "sum projections",
-            "each": "each optical section separately"}.get(params.z_projection, params.z_projection)
+            "each": "each optical section separately",
+            "slice": "a single optical section chosen for each image (by default the sharpest)"}.get(params.z_projection, params.z_projection)
     s.append(f"Measurements were made on {proj} of the "
              f"{'deconvolved ' if params.deconvolve else ''}stacks.")
 
@@ -80,6 +81,9 @@ def methods_text(params, rows: list, psf_desc: str, excluded: "list | None" = No
         o += (f" Autofluorescent gut granules, detected in the {params.dapi_channel} channel "
               f"(median + {params.granule_k_sigma:g} robust SD, dilated by "
               f"{params.granule_dilate_um:g} µm), were excluded from the outlined area.")
+    if getattr(params, "blind_review", False):
+        o += (" Outlines, puncta thresholds and exclusions were decided blind to condition: "
+              "the images were presented in random order without their names or conditions.")
     s.append(o)
 
     # puncta

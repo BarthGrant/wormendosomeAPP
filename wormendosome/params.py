@@ -62,7 +62,9 @@ class Params:
     noise: str = "high"               # 'none', 'low', 'medium', 'high'
     reuse_deconvolutions: bool = True # keep each deconvolution in the results folder and
                                       # reuse it while the stack and settings are unchanged
-    z_projection: str = "max"         # 'max', 'sum' or 'each' (every slice)
+    blind_review: bool = False        # review in shuffled order without condition or file names
+    z_projection: str = "max"         # 'max', 'sum', 'slice' (one slice, chosen for each
+                                      # image in the review window) or 'each' (every slice)
     # gut granules (DAPI channel)
     granule_k_sigma: float = 3.0
     granule_dilate_um: float = 0.3
