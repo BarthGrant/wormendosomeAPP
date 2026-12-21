@@ -1,6 +1,6 @@
 # wormendosomeAPP
 
-Version 1.4.0
+Version 1.5.0
 
 Quantifies endosomes and other fluorescent puncta in *C. elegans* tissues (intestine,
 coelomocytes, hypodermis, ALM neurons, ...) from spinning-disk z-stacks acquired in
@@ -52,7 +52,14 @@ NVIDIA driver.
 
 ## The window
 
-The main window is laid out in the order of the work:
+Since 1.5.0 the windows are drawn with Qt, so they look native on Mac and Windows and
+follow the system's light or dark mode. (`--tk` on the command line opens the older
+windows.) Each condition keeps one colour everywhere: the stack table, the Stats graphs,
+the report and the figure panels. Colours are a colour-blind-safe set, in the order the
+conditions were added.
+
+The main window is laid out in the order of the work, each step a card with a status
+(✓ done, • to do, ! needs attention):
 
 1. **Add stacks and set conditions** - drag `.nd` files, stacks or folders onto the
    table (or *Add files* / *Add folder*); check the table.
@@ -74,6 +81,12 @@ The main window is laid out in the order of the work:
 At start the app checks GitHub (at most once a day) for a newer version and offers to
 download it; *Help > Check for updates at start* switches this off. Nothing but the
 request for the latest release is sent.
+
+### Review window keys
+
+C centre · D draw · A add · E erase · H pan · P paint puncta · B paint background ·
+\+ / − zoom · 0 whole image · V switch image (deconvolved / before / DAPI) · Return accept.
+On a trackpad two fingers pan and a pinch zooms; on a mouse the wheel zooms.
 
 ## Quality checks
 

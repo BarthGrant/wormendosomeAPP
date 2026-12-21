@@ -18,6 +18,8 @@ with open(os.path.join('wormendosome', '__init__.py')) as _fh:
 # where wormendosome.accel points CuPy before loading it.  Without CuPy installed the
 # build is CPU-only and nothing here is added.
 extra_binaries, extra_datas, extra_hidden = [], [], []
+# the window icon (the .app and .exe icons are set below)
+extra_datas += [(os.path.join("icons", "icon_256.png"), "icons")]
 if sys.platform == "win32":
     try:
         import glob
@@ -120,6 +122,10 @@ a = Analysis(
         "wormendosome.figures", "wormendosome.checks", "wormendosome.autooutline",
         "wormendosome.methods", "wormendosome.update", "certifi", "tkinterdnd2",
         "wormendosome.formats", "czifile", "readlif", "readlif.reader", "bs4",
+        "wormendosome.colours", "wormendosome.qtui", "wormendosome.qtui.common",
+        "wormendosome.qtui.main_window", "wormendosome.qtui.review", "gfpstats.qt_stats",
+        "matplotlib.backends.backend_qtagg", "PySide6.QtCore", "PySide6.QtGui",
+        "PySide6.QtWidgets",
         "gfpstats", "gfpstats.data", "gfpstats.stats", "gfpstats.plot", "gfpstats.statsapp",
         "matplotlib.backends.backend_tkagg", "matplotlib.backends.backend_agg",
         "matplotlib.backends.backend_pdf", "matplotlib.backends.backend_svg",
@@ -135,7 +141,7 @@ a = Analysis(
     ],
     hookspath=[],
     runtime_hooks=[],
-    excludes=["PyQt5", "PyQt6", "PySide2", "PySide6", "IPython", "jupyter",
+    excludes=["PyQt5", "PyQt6", "PySide2", "IPython", "jupyter",
               "notebook", "pytest", "sphinx", "pandas.tests"],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
@@ -163,6 +169,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=os.path.join("icons", "wormendosome.ico") if sys.platform.startswith("win") else None,
 )
 coll = COLLECT(
     exe, a.binaries, a.zipfiles, a.datas,
@@ -177,6 +184,7 @@ if sys.platform == "darwin":
         coll,
         name="wormendosomeAPP.app",
         bundle_identifier="edu.rutgers.grantlab.wormendosome",
+        icon=os.path.join("icons", "wormendosome.icns"),
         version=VERSION,
         info_plist={
             "CFBundleName": "wormendosomeAPP",

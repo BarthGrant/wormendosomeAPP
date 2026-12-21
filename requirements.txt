@@ -17,3 +17,5 @@ certifi
 # package; install it without its optional extras: pip install --no-deps nd2
 czifile>=2026.1
 readlif>=0.6
+# the windows (Qt); without it the app falls back to the older Tk windows
+PySide6-Essentials>=6.7

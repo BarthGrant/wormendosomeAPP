@@ -258,6 +258,18 @@ def run_selftest() -> int:
                 pass
         print("  file formats          MetaMorph .nd/.stk/.tif, multi-channel and OME TIFF"
               + (", " + " ".join(readers) if readers else ""))
+        # the Qt windows build and draw (offscreen, so this works without a screen)
+        try:
+            qt_note = _qt_selftest(td, r)
+            print(f"  Qt windows            {qt_note}")
+        except ImportError as exc:
+            print(f"  Qt windows            not available ({exc}); the Tk windows are used")
+        except Exception as exc:
+            failures.append(f"Qt windows: {exc}")
+        from wormendosome.colours import PALETTE as _pa
+        from gfpstats.plot import PALETTE as _pb
+        if list(_pa) != list(_pb):
+            failures.append("condition colours differ between the app and Stats")
         from wormendosome.update import newer_than
         if not (newer_than("1.2.2", "1.3.0") and not newer_than("1.3.0", "1.2.10")):
             failures.append("version comparison wrong")
@@ -293,6 +305,54 @@ def run_selftest() -> int:
 
 # --------------------------------------------------------------------------- #
 # making a session PSF
+
+def _qt_selftest(td: str, row: dict) -> str:
+    """Build the main, review and Stats windows offscreen and draw them once."""
+    import numpy as np
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    import matplotlib
+    matplotlib.use("QtAgg")
+    app = QApplication.instance() or QApplication([])
+    from wormendosome.qtui.main_window import MainWindow
+    from wormendosome.qtui.review import ReviewDialog
+    from gfpstats.qt_stats import StatsWindow
+    import types
+    ctx = _qt_context()
+    ctx = types.SimpleNamespace(**{**vars(ctx), "load_settings": lambda: {},
+                                   "save_settings": lambda d: None})
+    w = MainWindow(ctx)
+    w.resize(1100, 900)
+    w.show()
+    app.processEvents()
+    img = w.grab()
+    if img.width() < 100:
+        raise RuntimeError("main window did not draw")
+    yy, xx = np.mgrid[:96, :96]
+    g = (100 + 400 * np.exp(-((yy - 48) ** 2 + (xx - 48) ** 2) / 300.0)).astype(np.float32)
+
+    class _A:
+        pixel_size_nm = 110.0
+    prep = {"label": "test", "path": "test", "acq": _A(), "gfp": g, "gfp_seg": g,
+            "roi_auto": np.ones(g.shape, bool), "puncta_threshold_auto": 200.0,
+            "raw_proj": g, "signal_name": "GFP", "qc": [("weak signal", "warn")]}
+    got = {}
+    p = Params(auto_outline=True)
+    d = ReviewDialog(w, prep, p, 0, 2, done=lambda dec: got.update(dec), session={})
+    d.show()
+    app.processEvents()
+    d._accept()
+    app.processEvents()
+    if got.get("action") != "accept" or not got["mask"].any():
+        raise RuntimeError("review window did not return an outline")
+    sw = StatsWindow([os.path.join(td, "per_animal.csv")] if os.path.exists(
+        os.path.join(td, "per_animal.csv")) else [])
+    sw.show()
+    app.processEvents()
+    for x in (sw, w):
+        x.close()
+    return "main, review (automatic outline accepted) and Stats windows draw"
+
 
 def make_session_psf(path: str, params: Params, kind: str = "blind", channel: str = "",
                      bead_nm: float = 100.0, on_progress=None) -> dict:
@@ -2054,7 +2114,26 @@ class App:
         return box
 
 
+def _qt_context():
+    import types
+    return types.SimpleNamespace(TITLE=TITLE, APP_NAME=APP_NAME, load_settings=load_settings,
+                                 save_settings=save_settings, make_session_psf=make_session_psf,
+                                 TIPS=TIPS)
+
+
 def main_gui() -> int:
+    """The Qt windows; the older Tk windows if Qt is missing or with --tk."""
+    if "--tk" not in sys.argv and not os.environ.get("WORMENDOSOME_TK"):
+        try:
+            from wormendosome.qtui.main_window import run_qt
+        except Exception as exc:                    # no PySide6: fall back to Tk
+            print(f"Qt windows unavailable ({exc}); using the Tk windows")
+        else:
+            return run_qt(_qt_context())
+    return main_gui_tk()
+
+
+def main_gui_tk() -> int:
     import tkinter as tk
     root = tk.Tk()
     root.title(TITLE)
