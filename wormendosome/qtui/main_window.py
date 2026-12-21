@@ -37,7 +37,9 @@ from .common import (Bridge, Callout, Collapsible, DropZone, StepCard, Thumbnail
 STACK_EXTS = (".nd", ".stk", ".tif", ".tiff", ".nd2", ".czi", ".lif")
 PSF_CHOICES = [("session", "session PSF (file)"), ("theoretical", "theoretical (from optics)"),
                ("blind", "blind, each stack")]
-Z_CHOICES = [("max", "maximum projection"), ("sum", "sum projection"), ("each", "each slice")]
+Z_CHOICES = [("max", "maximum projection"), ("sum", "sum projection"),
+             ("slice", "one slice (chosen for each image)")]
+Z_OLD = {"each": "slice"}        # settings saved by versions before 1.6.0
 CUSTOM = "custom (see Advanced settings)"
 NUMBER_FIELDS_ZERO_IS_FILE = ("pixel_size_um", "z_step_um")
 
@@ -301,7 +303,12 @@ class MainWindow(QMainWindow):
         self.z_combo = QComboBox()
         self.z_combo.addItems([l for _, l in Z_CHOICES])
         zk = [k for k, _ in Z_CHOICES]
-        self.z_combo.setCurrentIndex(zk.index(d["z_projection"]) if d["z_projection"] in zk else 0)
+        zp0 = Z_OLD.get(d["z_projection"], d["z_projection"])
+        self.z_combo.setCurrentIndex(zk.index(zp0) if zp0 in zk else 0)
+        self.z_combo.setToolTip("What is measured from each z-stack: a projection of all the "
+                                "slices, or one slice. With one slice, the review window opens "
+                                "on the sharpest slice and has a slider to choose another; the "
+                                "slice used is recorded in the results.")
         self.z_combo.currentIndexChanged.connect(lambda _=None: self._changed(""))
         self.auto_cb = QCheckBox("start each outline from an automatic outline of the cell body "
                                  "(you check and correct it)")
@@ -312,6 +319,16 @@ class MainWindow(QMainWindow):
                                 "yet on intestine.")
         self.auto_cb.toggled.connect(lambda _=None: self._changed(""))
         c.body.addLayout(self._row("Measure on", self.z_combo, None, self.auto_cb))
+        self.blind_cb = QCheckBox("blind review: show the images in random order, without "
+                                  "condition or file names")
+        self.blind_cb.setChecked(bool(d.get("blind_review", False)))
+        self.blind_cb.setToolTip("Guards against unconscious bias while outlining, setting "
+                                 "thresholds and excluding images. The results are saved with "
+                                 "the real names and conditions as usual. For full blinding, "
+                                 "have someone else set up the run, since this window lists "
+                                 "the files.")
+        self.blind_cb.toggled.connect(lambda _=None: self._changed(""))
+        c.body.addLayout(self._row(self.blind_cb))
         rec = QPushButton("Re-use outlines…")
         rec.clicked.connect(self.choose_recorded)
         self.rec_lbl = QLabel("from an earlier run's thresholds.csv")
@@ -508,6 +525,7 @@ class MainWindow(QMainWindow):
                  gpu="auto" if self.gpu_cb.isChecked() else "cpu",
                  reuse_deconvolutions=self.reuse_cb.isChecked(), z_projection=self._z_key(),
                  shape_factors=self.shape_cb.isChecked(), auto_outline=self.auto_cb.isChecked(),
+                 blind_review=self.blind_cb.isChecked(),
                  thresholds_file=self.recorded_path, classifier_file=self.classifier_path)
         return Params(**d)
 
@@ -542,12 +560,15 @@ class MainWindow(QMainWindow):
             if "reuse_deconvolutions" in d:
                 self.reuse_cb.setChecked(bool(d["reuse_deconvolutions"]))
             zk = [k for k, _ in Z_CHOICES]
-            if d.get("z_projection") in zk:
-                self.z_combo.setCurrentIndex(zk.index(d["z_projection"]))
+            zp = Z_OLD.get(d.get("z_projection"), d.get("z_projection"))
+            if zp in zk:
+                self.z_combo.setCurrentIndex(zk.index(zp))
             if "shape_factors" in d:
                 self.shape_cb.setChecked(bool(d["shape_factors"]))
             if "auto_outline" in d:
                 self.auto_cb.setChecked(bool(d["auto_outline"]))
+            if "blind_review" in d:
+                self.blind_cb.setChecked(bool(d["blind_review"]))
         finally:
             self._loading = False
         self.micro_combo.setCurrentText(microscope_for(self._optics_values()) or CUSTOM)
@@ -1413,6 +1434,8 @@ class MainWindow(QMainWindow):
                  ("Measure on", dict(Z_CHOICES)[params.z_projection]),
                  ("Outlines", "automatic outline proposed, you check each" if params.auto_outline
                   else "drawn by hand on each image")]
+        if params.blind_review:
+            lines.append(("Review", "blind: random order, condition and file names hidden"))
         if len(pxs) > 1 or len(zs) > 1:
             lines.append(("Note", "the stacks differ in pixel size or z step: compare intensities "
                                   "only between stacks taken alike"))
@@ -1688,8 +1711,10 @@ class MainWindow(QMainWindow):
             cond = conds.get(lab) or next((c for k, c in conds.items() if lab.startswith(k)), "")
             cmap = colour_map(conds.get(u.label, "") for u in self.units)
             try:
+                blind = bool(getattr(self._run_params, "blind_review", False))
                 dlg = ReviewDialog(self, prep, self._run_params, index, total, done=finished,
-                                   condition=cond, condition_colour=cmap.get(cond, ""),
+                                   condition="" if blind else cond,
+                                   condition_colour=cmap.get(cond, ""), blind=blind,
                                    session=self._clf_session,
                                    start_method=getattr(self, "_review_method", None)
                                    or ("classifier" if self._clf_session.get("clf") else "threshold"))
@@ -1741,7 +1766,9 @@ class MainWindow(QMainWindow):
         how = QComboBox()
         how.addItems(["maximum projection", "sum projection", "one slice"])
         zedit = QLineEdit()
-        zedit.setPlaceholderText("middle")
+        zedit.setPlaceholderText("measured")
+        zedit.setToolTip("Blank: the slice measured for each image (the middle slice for "
+                         "images measured on a projection).")
         zedit.setFixedWidth(70)
         g.addWidget(QLabel("Show"), 1, 0)
         g.addLayout(self._row(how, "slice (one slice)", zedit), 1, 1)

@@ -72,6 +72,8 @@ class FloatSlider(QWidget):
 
     def set(self, v, quiet=True):
         self._v = float(v)
+        if np.isfinite(self._v) and self._v > self.hi:     # keep the knob off the end stop
+            self.hi = self._v * 1.05 if self._v > 0 else self._v + 1.0
         self._quiet = quiet
         span = self.hi - self.lo or 1.0
         self.s.setValue(int(round((min(max(self._v, self.lo), self.hi) - self.lo) / span * SLIDER_STEPS)))
@@ -104,7 +106,7 @@ def _section(title: str) -> QLabel:
 class ReviewDialog(QDialog):
     def __init__(self, parent, prep: dict, params, index: int, total: int, done,
                  session: "dict | None" = None, start_method: str = "threshold",
-                 condition: str = "", condition_colour: str = ""):
+                 condition: str = "", condition_colour: str = "", blind: bool = False):
         super().__init__(parent)
         import matplotlib
         matplotlib.use("QtAgg")
@@ -115,6 +117,8 @@ class ReviewDialog(QDialog):
         self.session = session if session is not None else {}
         self.finished_ = False
         self.name = prep.get("label") or os.path.basename(prep["path"])
+        self.blind = blind
+        self.shown_name = (f"image {index + 1} (blind review)" if blind else self.name)
         self.sig_name = prep.get("signal_name") or "signal"
         self.exclude_fn = prep.get("exclude_fn")
         self._excl, self._excl_key = None, None
@@ -139,7 +143,8 @@ class ReviewDialog(QDialog):
         prev = self.session.get("view")
         self.first_view = not (prev and prev.get("set"))
 
-        self.setWindowTitle(f"Image {index + 1} of {total} - {self.name}" if total else self.name)
+        self.setWindowTitle(f"Image {index + 1} of {total} - {self.shown_name}" if total
+                            else self.shown_name)
         self.setWindowModality(Qt.ApplicationModal)
         self.setStyleSheet(style_sheet())
         outer = QHBoxLayout(self)
@@ -217,7 +222,9 @@ class ReviewDialog(QDialog):
         head = QLabel(f"Image {index + 1} of {total}" if total else "Image")
         head.setStyleSheet("font-size: 18px; font-weight: 700;")
         side.addWidget(head)
-        nm = QLabel(self.name)
+        nm = QLabel("Blind review: name and condition hidden" if blind else self.name)
+        if blind:
+            nm.setObjectName("muted")
         nm.setWordWrap(True)
         nm.setTextInteractionFlags(Qt.TextSelectableByMouse)
         side.addWidget(nm)
@@ -271,6 +278,32 @@ class ReviewDialog(QDialog):
         self.view_combo.currentIndexChanged.connect(self._view_chosen)
         sr.addWidget(self.view_combo, 1)
         side.addLayout(sr)
+        self.slice_sl = None
+        if prep.get("slice_fn") is not None and prep.get("n_z", 1) > 1:
+            nz = int(prep["n_z"])
+            zr2 = QHBoxLayout()
+            zr2.addWidget(QLabel("Slice"))
+            self.slice_sl = QSlider(Qt.Horizontal)
+            self.slice_sl.setRange(1, nz)
+            self.slice_sl.setPageStep(1)
+            self.slice_sl.setValue(int(prep["z"]) + 1)
+            self.slice_sl.setToolTip("The slice to outline and measure ([ and ] step through "
+                                     "the slices). The outline stays where it is.")
+            self.slice_spin = QSpinBox()
+            self.slice_spin.setRange(1, nz)
+            self.slice_spin.setValue(int(prep["z"]) + 1)
+            self.slice_sl.valueChanged.connect(self._slice_moved)
+            self.slice_spin.valueChanged.connect(self.slice_sl.setValue)
+            zr2.addWidget(self.slice_sl, 1)
+            zr2.addWidget(self.slice_spin)
+            side.addLayout(zr2)
+            self.slice_lbl = QLabel()
+            self.slice_lbl.setObjectName("muted")
+            side.addWidget(self.slice_lbl)
+            self._slice_timer = QTimer(self)
+            self._slice_timer.setSingleShot(True)
+            self._slice_timer.timeout.connect(self._load_slice)
+            self._slice_label()
         self.fill_cb = QCheckBox("highlight puncta")
         self.fill_cb.setChecked(True)
         self.fill_cb.toggled.connect(lambda _=None: self._schedule())
@@ -404,7 +437,9 @@ class ReviewDialog(QDialog):
 
         side.addStretch(1)
         keys = QLabel("Return accept · C centre · D draw · A add · E erase · H pan · "
-                      "+ / − zoom · 0 whole · V switch image · scroll pans, pinch zooms")
+                      "+ / − zoom · 0 whole · V switch image · "
+                      + ("[ ] previous / next slice · " if self.slice_sl is not None else "")
+                      + "scroll pans, pinch zooms")
         keys.setWordWrap(True)
         keys.setObjectName("muted")
         keys.setStyleSheet("font-size: 11px;")
@@ -449,6 +484,7 @@ class ReviewDialog(QDialog):
                         ("0", lambda: self._apply_view(1.0, self.W / 2, self.H / 2)),
                         ("V", lambda: self.view_combo.setCurrentIndex(
                             (self.view_combo.currentIndex() + 1) % self.view_combo.count())),
+                        ("[", lambda: self._step_slice(-1)), ("]", lambda: self._step_slice(1)),
                         ("Return", self._return_key), ("Enter", self._return_key)):
             QShortcut(QKeySequence(seq), self, activated=fn)
         # Return accepts the image, never a button that happens to have the focus
@@ -588,6 +624,63 @@ class ReviewDialog(QDialog):
             self.im.set_clim(float(lo), float(hi) if hi > lo else float(lo) + 1)
         self.view_lbl.setText(f"showing: {title}")
         self._schedule()
+
+    # =================================================================== #
+    # slice (when measuring one slice of each stack)
+
+    def _slice_label(self):
+        z = int(self.prep["z"]) + 1
+        best = int(self.prep.get("sharpest_z", 0)) + 1
+        self.slice_lbl.setText(f"slice {z} of {self.prep['n_z']}"
+                               + ("  (the sharpest)" if z == best else f"  ·  sharpest is {best}"))
+
+    def _step_slice(self, d):
+        if self.slice_sl is not None:
+            self.slice_sl.setValue(self.slice_sl.value() + d)
+
+    def _slice_moved(self, v):
+        if self.slice_spin.value() != v:
+            self.slice_spin.blockSignals(True)
+            self.slice_spin.setValue(v)
+            self.slice_spin.blockSignals(False)
+        self._slice_timer.start(120)
+
+    def _load_slice(self):
+        from ..pipeline import set_slice
+        z = self.slice_sl.value() - 1
+        if z == int(self.prep["z"]):
+            return
+        self._busy(True)
+        try:
+            set_slice(self.prep, z, self.params)
+        except Exception as exc:
+            self._busy(False)
+            QMessageBox.warning(self, "Slice", f"Could not read slice {z + 1}: {exc}")
+            return
+        self._busy(False)
+        self.gfp = self.prep["gfp_seg"]
+        sp = self.params.puncta_smooth_px
+        self.sm_gfp = ndi.gaussian_filter(self.gfp, sp) if sp else self.gfp
+        self.g_max = float(self.sm_gfp.max())
+        self.g_lo = float(np.percentile(self.gfp, 1))
+        self.g_pcts = np.percentile(self.gfp, [90, 95, 98, 99, 99.5, 99.8, 99.95, 100])
+        self.views = [(k, t, self.gfp if k == "deconvolved" else
+                       np.asarray(self.prep["raw_proj"], np.float32) if k == "raw" else img)
+                      for k, t, img in self.views]
+        self._prob, self._prob_key = None, None
+        # threshold slider ranges follow the new slice; a typed threshold is kept
+        p_auto = self.prep["puncta_threshold_auto"]
+        roi0 = self.prep["roi_auto"]
+        g_all = self.gfp[roi0] if roi0.any() else self.gfp.ravel()
+        p_lo, p_hi = float(np.median(self.gfp)), float(np.percentile(g_all, 99.95))
+        if np.isfinite(p_auto):
+            p_lo, p_hi = min(p_lo, p_auto), max(p_hi, p_auto * 1.05)
+        self.p_sl.lo, self.p_sl.hi = p_lo, p_hi
+        self.p_sl.set(self.p_sl.value())
+        self.u_sl.lo, self.u_sl.hi = p_lo, self.g_max
+        self.u_sl.set(self.u_sl.value() if self.upper_on else self.g_max)
+        self._slice_label()
+        self._view_chosen(self.view_idx)
 
     def _view_set(self):
         self.session.setdefault("view", {})["set"] = True
@@ -1041,6 +1134,9 @@ class ReviewDialog(QDialog):
             QMessageBox.warning(self, "Outline", f"There is no outline yet. Draw it on the "
                                 f"{self.sig_name} image, or Exclude the image.")
             return
+        if self.slice_sl is not None and self._slice_timer.isActive():
+            self._slice_timer.stop()
+            self._load_slice()
         decision = {"action": "accept", **self._region_decision()}
         decision["outline_how"] = ("automatic, accepted unchanged" if self._drawn_is_auto() else
                                    "automatic, corrected by hand" if self._auto_used else
@@ -1085,7 +1181,7 @@ class ReviewDialog(QDialog):
         dlg = QDialog(self)
         dlg.setWindowTitle("Exclude image")
         v = QVBoxLayout(dlg)
-        v.addWidget(QLabel(f"Leave {self.name} out of the results because:"))
+        v.addWidget(QLabel(f"Leave {'this image' if self.blind else self.name} out of the results because:"))
         grp = QButtonGroup(dlg)
         reasons = ["out of focus or blurred", "damaged, dying or abnormal cell",
                    "wrong cell or tissue / cell not in the field", "saturated", "too dim",
