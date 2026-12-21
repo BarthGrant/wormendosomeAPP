@@ -31,6 +31,8 @@ details{margin:6px 0}code{font-size:12px}
 .methods p{margin:0 0 8px}button{font:13px -apple-system,Segoe UI,sans-serif;padding:4px 12px;
   border-radius:6px;border:1px solid #bbb;background:#f4f4f4;cursor:pointer}
 .card.flagged{border-color:#e7a19d}
+.sw{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;
+  vertical-align:middle}
 .pair{display:grid;grid-template-columns:minmax(150px,34%) 1fr;gap:8px;align-items:center}
 .pair img.thumb{border:1px solid #ccc}
 """
@@ -127,6 +129,12 @@ def write_report(outdir: str, rows: list, qc_paths: list, psf_desc: str, params,
         c = r.get("condition") or "(ungrouped)"
         if c not in conds:
             conds.append(c)
+    from .colours import colour_map
+    cmap = colour_map(r.get("condition") or "" for r in rows)
+
+    def swatch(c):
+        col = cmap.get("" if c == "(ungrouped)" else c, "#9aa0a6")
+        return f"<span class='sw' style='background:{col}'></span>"
     parts.append("<h2>Summary</h2><table><tr><th>condition</th><th>n</th>"
                  + "".join(f"<th>{e(lab)}<br><span class='meta'>median</span></th>"
                            for _, lab, _ in KEY) + "</tr>")
@@ -137,7 +145,7 @@ def write_report(outdir: str, rows: list, qc_paths: list, psf_desc: str, params,
             v = [float(r[key]) for r in rs if key in r and np.isfinite(float(r[key]))]
             cells.append(_fmt(float(np.median(v)) if v else float("nan"),
                               f.replace(":d}", ":.1f}")))
-        parts.append(f"<tr><td>{e(c)}</td><td>{len(rs)}</td>"
+        parts.append(f"<tr><td style='text-align:left'>{swatch(c)}{e(c)}</td><td>{len(rs)}</td>"
                      + "".join(f"<td>{x}</td>" for x in cells) + "</tr>")
     parts.append("</table><p class='meta'>Statistics: open the results in the Stats "
                  "window.</p>")
@@ -190,7 +198,8 @@ def write_report(outdir: str, rows: list, qc_paths: list, psf_desc: str, params,
             img = "<p class='meta'>(no QC picture: switch on QC images to include one)</p>"
         cls = " flagged" if (r.get("qc_n_bad") or 0) > 0 else ""
         parts.append(f"<div class='card{cls}'><h3>{e(str(r.get('file')))} "
-                     f"<span class='meta'>{e(str(r.get('condition') or ''))}</span></h3>"
+                     f"<span class='meta'>{swatch(r.get('condition') or '(ungrouped)')}"
+                     f"{e(str(r.get('condition') or ''))}</span></h3>"
                      f"{img}<div>{fl}</div><div class='kv'>{kv}</div></div>")
     parts.append("</div></body></html>")
     p = os.path.join(outdir, "report.html")

@@ -154,7 +154,7 @@ def make_panels(results_dir: str, how: str = "max", z: "int | None" = None,
         tifffile.imwrite(p, rgb, photometric="rgb", **kw)
         written.append(p)
         shown.append((cond.get(stem, ""), stem, rgb))
-    sheet = _contact_sheet(shown, outdir, scale_bar_um)
+    sheet = _contact_sheet(shown, outdir, scale_bar_um, order=list(dict.fromkeys(cond.values())))
     written += sheet
     proj = {"max": "maximum projection", "sum": "sum projection",
             "slice": f"slice {z if z else '(middle)'}"}[how]
@@ -175,8 +175,10 @@ def make_panels(results_dir: str, how: str = "max", z: "int | None" = None,
     return {"folder": outdir, "files": written, "range": (lo, hi), "n": len(imgs)}
 
 
-def _contact_sheet(shown: list, outdir: str, scale_bar_um: float) -> list:
-    """One page per batch: conditions in rows (in name order), images across."""
+def _contact_sheet(shown: list, outdir: str, scale_bar_um: float, order=None) -> list:
+    """One page per batch: conditions in rows (in run order, each labelled in its own
+    colour, as in Stats and the report), images across."""
+    from .colours import colour_map
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -184,8 +186,11 @@ def _contact_sheet(shown: list, outdir: str, scale_bar_um: float) -> list:
     for c, stem, rgb in shown:
         groups.setdefault(c or "(no condition)", []).append((stem, rgb))
     ncol = min(6, max(len(v) for v in groups.values()))
+    names = [c for c in (order or []) if c in groups] + sorted(c for c in groups
+                                                              if c not in (order or []))
+    cmap = colour_map(names)
     rows = []
-    for c in sorted(groups):
+    for c in names:
         items = sorted(groups[c])
         for k in range(0, len(items), ncol):
             rows.append((c if k == 0 else "", items[k:k + ncol]))
@@ -201,7 +206,8 @@ def _contact_sheet(shown: list, outdir: str, scale_bar_um: float) -> list:
                 ax.set_title(stem, fontsize=6)
         if c:
             axes[r][0].text(-0.06, 0.5, c, transform=axes[r][0].transAxes, rotation=90,
-                            ha="right", va="center", fontsize=9, fontweight="bold")
+                            ha="right", va="center", fontsize=9, fontweight="bold",
+                            color=cmap.get(c, "#333"))
     note = f"same display range for every panel; scale bar {scale_bar_um:g} µm" if scale_bar_um \
         else "same display range for every panel"
     fig.suptitle(note, fontsize=8)
