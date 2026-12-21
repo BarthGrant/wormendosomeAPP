@@ -303,7 +303,19 @@ class StatsWindow(QMainWindow):
     # ---------------- analysis ---------------- #
     def _show_fig(self, fig):
         from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-        canvas = FigureCanvasQTAgg(fig)
+
+        class _Canvas(FigureCanvasQTAgg):
+            # The graphs are a picture inside a scroll area: pass the scroll wheel and
+            # trackpad to the scroll area instead of keeping it for matplotlib.
+            def wheelEvent(self, event):
+                from PySide6.QtWidgets import QApplication
+                parent = self.parentWidget()
+                if parent is not None:
+                    QApplication.sendEvent(parent, event)
+                else:
+                    event.ignore()
+
+        canvas = _Canvas(fig)
         w, h = (int(v) for v in fig.get_size_inches() * fig.dpi)
         canvas.setFixedSize(w, h)
         old = self.plot_scroll.takeWidget()
