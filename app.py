@@ -714,7 +714,7 @@ class App:
         an.grid(row=2, column=0, sticky="w", pady=(4, 0))
         ttk.Label(an, text="Measure on").pack(side="left")
         self.Z_CHOICES = [("max", "maximum projection"), ("sum", "sum projection"),
-                          ("each", "each slice")]
+                          ("slice", "one slice (the sharpest)"), ("each", "each slice")]
         self.z_var = tk.StringVar()
         self.z_combo = ttk.Combobox(an, textvariable=self.z_var, state="readonly", width=18,
                                     values=[l for _, l in self.Z_CHOICES])

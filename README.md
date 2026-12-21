@@ -1,6 +1,6 @@
 # wormendosomeAPP
 
-Version 1.5.1
+Version 1.6.0
 
 Quantifies endosomes and other fluorescent puncta in *C. elegans* tissues (intestine,
 coelomocytes, hypodermis, ALM neurons, ...) from spinning-disk z-stacks acquired in
@@ -82,6 +82,14 @@ At start the app checks GitHub (at most once a day) for a newer version and offe
 download it; *Help > Check for updates at start* switches this off. Nothing but the
 request for the latest release is sent.
 
+### Blind review
+
+Tick **blind review** (step 3) to see the images in random order, with their file
+names and conditions hidden, while outlining, setting thresholds and excluding images.
+The results are saved with the real names and conditions as usual, and the methods
+paragraph says the review was blind. The main window still lists the files, so for full
+blinding have someone else set up the run.
+
 ### Review window keys
 
 C centre · D draw · A add · E erase · H pan · P paint puncta · B paint background ·
@@ -90,8 +98,9 @@ On a trackpad two fingers pan and a pinch zooms; on a mouse the wheel zooms.
 
 ## Quality checks
 
-Every stack is checked while it is read: saturated pixels, a dim signal (brightest
-signal against the noise), the sharpest slice at the top or bottom of the stack (the
+Every stack is checked while it is read: saturated pixels, a dim signal (the brightest
+point, after a 3×3 median filter removes single hot pixels, against the noise; red
+below 4×, amber below 8×), the sharpest slice at the top or bottom of the stack (the
 stack may not cover the cell), drift or movement between the top and bottom of the
 stack, and a failed deconvolution. The flags appear above the image in the review
 window, on the image's card in the report (red for problems, amber for notes) and in
@@ -227,14 +236,17 @@ convolution on it matches the CPU; the self-test prints which was found and how 
 test stack takes on each. Untick *use GPU if available* (or set WORMENDOSOME_GPU=off)
 to force the CPU. The report records where each run was computed.
 
-**z-stacks**: after deconvolution the stack is reduced to a maximum or sum projection,
-or every slice is analysed. The deconvolved stack is saved (32-bit, calibrated) in
-`deconvolved/`.
+**z-stacks**: after deconvolution each stack is measured on a maximum or sum
+projection, or on **one slice** (*Measure on: one slice*). With one slice the review
+window opens on the sharpest slice of each stack and has a **Slice** slider ([ and ]
+step through the slices) to choose another before outlining; the slice used is recorded
+in `per_animal.csv` (`z_projection`, e.g. "slice 8") and in `thresholds.csv`, so
+re-used outlines are measured on the same slice. The deconvolved stack is saved
+(32-bit, calibrated) in `deconvolved/`.
 
 **Single slices, no deconvolution**: untick *Deconvolution on* to analyse the images as
 recorded (camera background subtracted). Single-plane images (e.g. one plane exported
-from MetaMorph) can be added like stacks; with *z-stacks: each slice* every slice of a
-stack is analysed on its own. Without deconvolution no z step is needed; enter the pixel
+from MetaMorph) can be added like stacks. Without deconvolution no z step is needed; enter the pixel
 size under *if not in the file* when the file does not record it.
 
 ## Outlines and puncta
@@ -290,7 +302,8 @@ in `thresholds.csv`; **Re-use outlines...** applies them again to a later run.
 **Open in Stats** compares conditions (rank or t tests, figures).
 
 **Make figure panels...** turns the deconvolved stacks of a results folder into figure
-panels: maximum or sum projection or one slice, in a chosen colour, with **the same
+panels: maximum or sum projection or one slice (by default the slice measured for
+each image), in a chosen colour, with **the same
 display range for every panel** (automatic from all images pooled, or set by hand), a
 scale bar, and optionally cropped to each drawn outline. It writes one RGB TIFF per
 image, a contact sheet (PDF and PNG) grouped by condition, and `panels_settings.txt`
